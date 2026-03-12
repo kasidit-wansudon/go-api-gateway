@@ -1,0 +1,97 @@
+##
+## Go API Gateway — Sample Configuration
+## Copy this file and adjust to your environment.
+##
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  read_timeout: 15s
+  write_timeout: 15s
+  idle_timeout: 60s
+  shutdown_timeout: 30s
+
+logging:
+  level: info        # debug | info | warn | error
+  format: json       # json | console
+
+redis:
+  host: redis
+  port: 6379
+  password: ""
+  db: 0
+
+postgres:
+  host: postgres
+  port: 5432
+  user: gateway
+  password: gateway_secret
+  dbname: gateway
+  sslmode: disable
+
+auth:
+  jwt_secret: change-me-in-production-use-a-strong-secret
+  jwt_issuer: go-api-gateway
+  token_expiry: 24h
+
+metrics:
+  enabled: true
+  path: /metrics
+  port: 9090
+
+admin:
+  enabled: true
+  port: 9091
+  api_key: admin-secret-key
+
+routes:
+  - path: /api/v1/users
+    upstream: http://user-service:8001
+    methods: [GET, POST, PUT, DELETE]
+    strip_prefix: true
+    auth_required: true
+    timeout: 10s
+    rate_limit:
+      enabled: true
+      rate: 100
+      burst: 20
+      window: 1m
+    circuit_breaker:
+      enabled: true
+      max_failures: 5
+      timeout: 30s
+      reset_timeout: 60s
+
+  - path: /api/v1/products
+    upstream: http://product-service:8002
+    methods: [GET, POST, PUT, DELETE]
+    strip_prefix: true
+    auth_required: false
+    timeout: 15s
+    rate_limit:
+      enabled: true
+      rate: 200
+      burst: 50
+      window: 1m
+    circuit_breaker:
+      enabled: true
+      max_failures: 5
+      timeout: 30s
+      reset_timeout: 60s
+
+  - path: /api/v1/orders
+    upstream: http://order-service:8003
+    methods: [GET, POST]
+    strip_prefix: true
+    auth_required: true
+    timeout: 30s
+    rate_limit:
+      enabled: true
+      rate: 50
+      burst: 10
+      window: 1m
+    circuit_breaker:
+      enabled: true
+      max_failures: 3
+      timeout: 30s
+      reset_timeout: 120s

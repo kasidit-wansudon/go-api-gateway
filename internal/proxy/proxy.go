@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -162,6 +163,7 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 			}
 			return nil
 		},
+		ErrorLog: log.New(r.logger, "", 0), // answers that break off half way
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			r.handleError(w, req, cfg, err)
 		},

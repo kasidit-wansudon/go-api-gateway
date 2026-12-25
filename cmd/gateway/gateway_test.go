@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
 	"net/http"
@@ -202,6 +203,44 @@ routes:
 	}
 	if got := resp.Header.Get("Access-Control-Expose-Headers"); got != "X-Total" {
 		t.Errorf("header of the upstream was lost: %q", got)
+	}
+}
+
+func TestBrokenOffAnswersAreCountedAndLogged(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		_, _ = io.WriteString(w, "only this")
+	}))
+	defer up.Close()
+	var logs bytes.Buffer
+	gw, err := newGateway(&config.Config{
+		Metrics: config.MetricsConfig{Enabled: true},
+		Routes:  []config.RouteConfig{{Path: "/a", Upstream: up.URL}},
+	}, zerolog.New(&logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gw.handler)
+	resp, err := http.Get(srv.URL + "/a")
+	if err == nil {
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Error("the client did not notice that the answer is incomplete")
+	}
+	srv.Close() // waits for the request, so that the log can be read
+
+	rec := httptest.NewRecorder()
+	gw.recorder.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if want := `gateway_http_requests_total{method="GET",path="/a",status="200"} 1`; !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("metrics lack %q", want)
+	}
+	if got := strings.Count(logs.String(), `"message":"request aborted"`); got != 1 {
+		t.Errorf("%d lines for the request, want 1:\n%s", got, logs.String())
+	}
+	if !strings.Contains(logs.String(), `"message":"httputil: ReverseProxy read error during body copy`) {
+		t.Errorf("the reason is not in the log:\n%s", logs.String())
 	}
 }
 

@@ -103,6 +103,20 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
+// finish calls next and then done, also when next panics: the proxy ends an answer
+// that broke off half way with a panic, and other panics are answered by Recovery.
+func finish(next http.Handler, w *responseWriter, r *http.Request, done func(aborted bool)) {
+	aborted := true
+	defer func() {
+		if aborted && !w.wroteHeader {
+			w.status = http.StatusInternalServerError
+		}
+		done(aborted)
+	}()
+	next.ServeHTTP(w, r)
+	aborted = false
+}
+
 // Logging returns a middleware that logs request details using zerolog.
 func Logging(logger zerolog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -110,19 +124,21 @@ func Logging(logger zerolog.Logger) func(http.Handler) http.Handler {
 			start := time.Now()
 			wrapped := wrapResponseWriter(w)
 
-			next.ServeHTTP(wrapped, r)
-
-			duration := time.Since(start)
-
-			logger.Info().
-				Str("method", r.Method).
-				Str("path", r.URL.Path).
-				Str("remote_addr", r.RemoteAddr).
-				Int("status", wrapped.status).
-				Dur("duration", duration).
-				Str("request_id", w.Header().Get("X-Request-ID")).
-				Str("user_agent", r.UserAgent()).
-				Msg("request completed")
+			finish(next, wrapped, r, func(aborted bool) {
+				event, message := logger.Info(), "request completed"
+				if aborted {
+					event, message = logger.Warn(), "request aborted"
+				}
+				event.
+					Str("method", r.Method).
+					Str("path", r.URL.Path).
+					Str("remote_addr", r.RemoteAddr).
+					Int("status", wrapped.status).
+					Dur("duration", time.Since(start)).
+					Str("request_id", w.Header().Get("X-Request-ID")).
+					Str("user_agent", r.UserAgent()).
+					Msg(message)
+			})
 		})
 	}
 }
@@ -232,9 +248,9 @@ func Metrics(recorder *metrics.Recorder, label func(*http.Request) string) func(
 			wrapped := wrapResponseWriter(w)
 			route := label(r)
 
-			next.ServeHTTP(wrapped, r)
-
-			recorder.RecordRequest(r.Method, route, wrapped.status, wrapped.size, time.Since(start))
+			finish(next, wrapped, r, func(bool) {
+				recorder.RecordRequest(r.Method, route, wrapped.status, wrapped.size, time.Since(start))
+			})
 		})
 	}
 }

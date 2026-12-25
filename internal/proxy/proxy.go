@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -289,8 +290,33 @@ func (r *Router) ListRoutes() []config.RouteConfig {
 	return routes
 }
 
+// ambiguousPath reports whether an upstream that tidies paths could read p as the
+// path of another route than the gateway does: /files/x/../secret or /files//secret
+// must not get past the rules of a route /files/secret.
+func (r *Router) ambiguousPath(p string) bool {
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	if !strings.Contains(p, "//") {
+		return false
+	}
+	clean := path.Clean(p)
+	if strings.HasSuffix(p, "/") && clean != "/" {
+		clean += "/"
+	}
+	asSent, _ := r.GetRoute(p)
+	tidied, _ := r.GetRoute(clean)
+	return asSent != tidied
+}
+
 // ServeHTTP dispatches incoming requests to the appropriate upstream.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r.ambiguousPath(req.URL.Path) {
+		middleware.WriteError(w, http.StatusBadRequest, "path must not contain . or .. segments or lead to another route")
+		return
+	}
 	route, found := r.GetRoute(req.URL.Path)
 	if !found {
 		middleware.WriteError(w, http.StatusNotFound, "no route matched")

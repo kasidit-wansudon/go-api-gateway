@@ -96,6 +96,43 @@ func TestForwardedRequest(t *testing.T) {
 	}
 }
 
+func TestProtectedRouteIsNotReachedThroughUntidyPaths(t *testing.T) {
+	var seen []string
+	up := newUpstream(t, func(_ http.ResponseWriter, r *http.Request) { seen = append(seen, r.URL.EscapedPath()) })
+	r := newRouter(t, Options{Validator: auth.NewValidator("secret", "")},
+		config.RouteConfig{Path: "/files", Upstream: up, StripPrefix: true},
+		config.RouteConfig{Path: "/files/secret", Upstream: up + "/secret", StripPrefix: true, AuthRequired: true},
+	)
+	for _, path := range []string{
+		"/files/x/../secret/a",
+		"/files/../files/secret",
+		"/files/%2e%2e/files/secret",
+		"/files/x%2F..%2Fsecret",
+		"/files/./secret/a",
+		"/files/%2e/secret/",
+		"/files//secret/a",
+		"/files///secret/",
+		"/files/..",
+	} {
+		if rec := do(r, "GET", path); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400", path, rec.Code)
+		}
+	}
+	if len(seen) != 0 {
+		t.Fatalf("upstream was reached with %q", seen)
+	}
+
+	// Dots inside names and doubled slashes that stay on their route are fine.
+	for _, path := range []string{"/files/a..b/.c/", "/files/http://x/y", "/files/a//"} {
+		if rec := do(r, "GET", path); rec.Code != http.StatusOK {
+			t.Errorf("%s: got %d, want 200", path, rec.Code)
+		}
+	}
+	if len(seen) != 3 || seen[0] != "/a..b/.c/" || seen[1] != "/http://x/y" || seen[2] != "/a//" {
+		t.Errorf("upstream saw %q", seen)
+	}
+}
+
 func TestRouteRateLimit(t *testing.T) {
 	up := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	v := auth.NewValidator("secret", "")

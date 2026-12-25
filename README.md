@@ -17,7 +17,7 @@ Every request passes: recovery → request ID → log → metrics → CORS → g
 
 ## Quick start
 
-Needs Go 1.26 (Go 1.21 or newer downloads it by itself).
+Needs Go 1.24 or newer.
 
 ```bash
 make build

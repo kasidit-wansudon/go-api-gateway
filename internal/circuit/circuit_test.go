@@ -50,8 +50,8 @@ func TestBreaker_TransitionsToHalfOpen(t *testing.T) {
 	cb := NewBreaker(2, 50*time.Millisecond)
 
 	// Trip the circuit
-	cb.Execute(func() error { return errUpstream })
-	cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
 
 	if cb.CurrentState() != StateOpen {
 		t.Fatalf("expected state open, got %s", cb.CurrentState())
@@ -76,8 +76,8 @@ func TestBreaker_HalfOpenFailureReopens(t *testing.T) {
 	cb := NewBreaker(2, 50*time.Millisecond)
 
 	// Trip the circuit
-	cb.Execute(func() error { return errUpstream })
-	cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
 
 	// Wait for reset timeout to enter half-open
 	time.Sleep(60 * time.Millisecond)
@@ -94,7 +94,7 @@ func TestBreaker_Reset(t *testing.T) {
 	cb := NewBreaker(1, time.Hour)
 
 	// Trip the circuit
-	cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
 
 	if cb.CurrentState() != StateOpen {
 		t.Fatalf("expected state open, got %s", cb.CurrentState())
@@ -116,19 +116,19 @@ func TestBreaker_FailureCountResets(t *testing.T) {
 	cb := NewBreaker(3, time.Second)
 
 	// 2 failures
-	cb.Execute(func() error { return errUpstream })
-	cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
 
 	// 1 success should reset failure count
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 
 	if cb.Failures() != 0 {
 		t.Errorf("expected 0 failures after success, got %d", cb.Failures())
 	}
 
 	// Need 3 more failures to trip
-	cb.Execute(func() error { return errUpstream })
-	cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
+	_ = cb.Execute(func() error { return errUpstream })
 
 	if cb.CurrentState() != StateClosed {
 		t.Error("should still be closed after only 2 failures")

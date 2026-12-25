@@ -64,7 +64,7 @@ routes:
     methods: [GET, POST]      # empty: all
     strip_prefix: true        # the upstream sees /1 instead of /api/v1/users/1
     auth_required: true
-    timeout: 10s
+    timeout: 10s              # may be longer than the timeouts of the server
     rate_limit:
       enabled: true
       rate: 100               # requests per window
@@ -75,6 +75,8 @@ routes:
       max_failures: 5         # in a row
       reset_timeout: 60s      # pause before the next try
 ```
+
+A route without `timeout` waits for the start of an answer until just before `server.write_timeout` ends the connection: 14 seconds with the default of 15.
 
 Every setting outside `routes` can come from the environment, with the prefix `GATEWAY_` and `_` for each level:
 

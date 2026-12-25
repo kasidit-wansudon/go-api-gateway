@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -35,7 +37,10 @@ func startGateway(t *testing.T, yaml string, upstream http.HandlerFunc) (*httpte
 		t.Fatal(err)
 	}
 	t.Cleanup(gw.Close)
-	srv := httptest.NewServer(gw.handler)
+	srv := httptest.NewUnstartedServer(gw.handler)
+	srv.Config.ReadTimeout = mgr.Get().Server.ReadTimeout
+	srv.Config.WriteTimeout = mgr.Get().Server.WriteTimeout
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv, gw, mgr.Get()
 }
@@ -180,5 +185,69 @@ routes:
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("first event did not arrive while the upstream was still sending")
+	}
+}
+
+// slowReader needs a while for its few bytes.
+type slowReader struct{ left int }
+
+func (r *slowReader) Read(p []byte) (int, error) {
+	if r.left == 0 {
+		return 0, io.EOF
+	}
+	r.left--
+	time.Sleep(250 * time.Millisecond)
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestTimeoutsOfRoutesAndServer(t *testing.T) {
+	srv, _, _ := startGateway(t, `
+admin: {enabled: false}
+server: {read_timeout: 1s, write_timeout: 1s}
+routes:
+  - {path: /long, upstream: UPSTREAM, timeout: 10s}
+  - {path: /default, upstream: UPSTREAM}
+`, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodGet {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	})
+
+	if status, _ := get(t, srv.URL+"/long"); status != http.StatusOK {
+		t.Errorf("route timeout above the server's: got %d, want 200", status)
+	}
+	if status, _ := get(t, srv.URL+"/default"); status != http.StatusGatewayTimeout {
+		t.Errorf("route without timeout: got %d, want 504", status)
+	}
+
+	resp, err := http.Post(srv.URL+"/long", "text/plain", &slowReader{left: 6})
+	if err != nil {
+		t.Fatalf("slow upload to /long: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("slow upload to /long: got %d, want 200", resp.StatusCode)
+	}
+
+	// By hand, because Go's client may miss an answer that comes before its body is sent.
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /default HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+	resp, err = http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("unfinished upload to /default: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Errorf("unfinished upload to /default: got %d, want 408", resp.StatusCode)
 	}
 }

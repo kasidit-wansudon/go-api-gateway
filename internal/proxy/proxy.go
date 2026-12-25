@@ -41,6 +41,10 @@ type Options struct {
 	NewLimiter func(route string, rule config.RateLimitRule) ratelimit.Limiter
 	// TrustForwardedFor keeps X-Forwarded-* headers sent by the client.
 	TrustForwardedFor bool
+	// ReadTimeout and WriteTimeout are those of the server. A route without a
+	// timeout of its own has to answer before they end the connection.
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
 }
 
 // Router manages dynamic route registration and reverse proxy dispatch.
@@ -71,7 +75,6 @@ func NewRouter(logger zerolog.Logger, opts Options) *Router {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
 	}
 
 	if opts.NewLimiter == nil {
@@ -117,7 +120,11 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 		return nil, fmt.Errorf("invalid upstream URL %q: %w", cfg.Upstream, err)
 	}
 
-	var transport http.RoundTripper = bodyTransport{next: r.transport}
+	transport := r.transport
+	if cfg.Timeout == 0 {
+		transport = answerTimeout{next: transport, timeout: r.defaultTimeout()}
+	}
+	transport = bodyTransport{next: transport}
 	if cfg.CircuitBreaker.Enabled {
 		transport = &breakerTransport{
 			next:     transport,
@@ -148,6 +155,8 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 
 	if cfg.Timeout > 0 {
 		route.handler = withTimeout(route.handler, cfg.Timeout)
+	} else if wait := r.defaultTimeout(); r.opts.ReadTimeout <= 0 || wait < r.opts.ReadTimeout {
+		route.handler = withBodyDeadline(route.handler, wait)
 	}
 	if cfg.RateLimit.Enabled {
 		route.limiter = r.opts.NewLimiter(cfg.Path, cfg.RateLimit)
@@ -188,16 +197,58 @@ func ensureSlash(p string) string {
 // take longer than server.read_timeout and server.write_timeout.
 func withTimeout(next http.Handler, timeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		conn := http.NewResponseController(w)
-		_ = conn.SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
-		if req.Body != nil && req.Body != http.NoBody {
-			// A little after the timeout, which has to be the one that is noticed.
-			_ = conn.SetReadDeadline(time.Now().Add(timeout + 100*time.Millisecond))
-		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
 		ctx, cancel := context.WithTimeout(req.Context(), timeout)
 		defer cancel()
-		next.ServeHTTP(w, req.WithContext(ctx))
+		withBodyDeadline(next, timeout).ServeHTTP(w, req.WithContext(ctx))
 	})
+}
+
+// withBodyDeadline ends waiting for the body of the client a little after the
+// timeout, which has to be the one that is noticed.
+func withBodyDeadline(next http.Handler, timeout time.Duration) http.Handler {
+	timeout += min(timeout/50, 100*time.Millisecond)
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Body != nil && req.Body != http.NoBody {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+// defaultTimeout is how long a route without a timeout waits for the upstream to
+// begin its answer: a little less than the server's write timeout, so that the
+// client still gets an answer from the gateway.
+func (r *Router) defaultTimeout() time.Duration {
+	limit := r.opts.WriteTimeout
+	if limit <= 0 {
+		return 30 * time.Second
+	}
+	return limit - min(limit/10, time.Second)
+}
+
+// answerTimeout limits the time until the upstream begins to answer, but not the
+// answer itself: event streams and WebSockets stay open.
+type answerTimeout struct {
+	next    http.RoundTripper
+	timeout time.Duration
+}
+
+func (t answerTimeout) RoundTrip(req *http.Request) (*http.Response, error) {
+	// The context ends with that of the request, at the latest when it is answered.
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(t.timeout, func() { cancel(context.DeadlineExceeded) })
+	resp, err := t.next.RoundTrip(req.WithContext(ctx))
+	if !timer.Stop() && req.Context().Err() == nil {
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return nil, context.DeadlineExceeded
+	}
+	if err != nil {
+		cancel(err)
+	}
+	return resp, err
 }
 
 // errUpstreamStatus marks a 5xx answer as a failure for the circuit breaker.

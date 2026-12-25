@@ -55,6 +55,8 @@ func newGateway(cfg *config.Config, logger zerolog.Logger) (*gateway, error) {
 		Recorder:          gw.recorder,
 		NewLimiter:        newLimiter,
 		TrustForwardedFor: cfg.Server.TrustForwardedFor,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
 	})
 	if err := gw.router.LoadRoutes(cfg.Routes); err != nil {
 		gw.Close()

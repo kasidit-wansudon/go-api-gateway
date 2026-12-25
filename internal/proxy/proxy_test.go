@@ -313,6 +313,19 @@ func TestRouteTimeout(t *testing.T) {
 	}
 }
 
+func TestDefaultTimeout(t *testing.T) {
+	for write, want := range map[time.Duration]time.Duration{
+		0:                30 * time.Second,
+		time.Second:      900 * time.Millisecond,
+		15 * time.Second: 14 * time.Second,
+		90 * time.Second: 89 * time.Second,
+	} {
+		if got := NewRouter(zerolog.Nop(), Options{WriteTimeout: write}).defaultTimeout(); got != want {
+			t.Errorf("write timeout %s: got %s, want %s", write, got, want)
+		}
+	}
+}
+
 func TestInvalidRoutesAreRejected(t *testing.T) {
 	r := newRouter(t, Options{Validator: auth.NewValidator("", "")})
 	for name, cfg := range map[string]config.RouteConfig{

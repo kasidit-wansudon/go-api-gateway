@@ -374,18 +374,22 @@ func (r *Router) ListRoutes() []config.RouteConfig {
 
 // ambiguousPath reports whether an upstream that tidies paths could read p as the
 // path of another route than the gateway does: /files/x/../secret or /files//secret
-// must not get past the rules of a route /files/secret.
+// must not get past the rules of a route /files/secret. Some servers also read \ as /
+// and drop what follows a semicolon in a segment.
 func (r *Router) ambiguousPath(p string) bool {
-	for _, segment := range strings.Split(p, "/") {
-		if segment == "." || segment == ".." {
+	segments := strings.Split(strings.ReplaceAll(p, `\`, "/"), "/")
+	for i, segment := range segments {
+		segments[i], _, _ = strings.Cut(segment, ";")
+		if segments[i] == "." || segments[i] == ".." {
 			return true
 		}
 	}
-	if !strings.Contains(p, "//") {
+	tidy := strings.Join(segments, "/")
+	if tidy == p && !strings.Contains(p, "//") {
 		return false
 	}
-	clean := path.Clean(p)
-	if strings.HasSuffix(p, "/") && clean != "/" {
+	clean := path.Clean(tidy)
+	if strings.HasSuffix(tidy, "/") && clean != "/" {
 		clean += "/"
 	}
 	asSent, _ := r.GetRoute(p)

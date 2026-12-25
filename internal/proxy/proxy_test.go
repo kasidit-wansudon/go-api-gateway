@@ -124,6 +124,13 @@ func TestProtectedRouteIsNotReachedThroughUntidyPaths(t *testing.T) {
 		"/files//secret/a",
 		"/files///secret/",
 		"/files/..",
+		// Java servers drop what follows a semicolon, Windows servers read \ as /.
+		"/files/..;/files/secret",
+		"/files/x/..;a=1/secret",
+		"/files/secret;a=1/b",
+		"/files/;/secret",
+		"/files/x%5C..%5Csecret",
+		"/files/%5Csecret",
 	} {
 		if rec := do(r, "GET", path); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: got %d, want 400", path, rec.Code)
@@ -133,13 +140,13 @@ func TestProtectedRouteIsNotReachedThroughUntidyPaths(t *testing.T) {
 		t.Fatalf("upstream was reached with %q", seen)
 	}
 
-	// Dots inside names and doubled slashes that stay on their route are fine.
-	for _, path := range []string{"/files/a..b/.c/", "/files/http://x/y", "/files/a//"} {
+	// Dots inside names, doubled slashes and semicolons that stay on their route are fine.
+	for _, path := range []string{"/files/a..b/.c/", "/files/http://x/y", "/files/a//", "/files/a;v=1/b"} {
 		if rec := do(r, "GET", path); rec.Code != http.StatusOK {
 			t.Errorf("%s: got %d, want 200", path, rec.Code)
 		}
 	}
-	if len(seen) != 3 || seen[0] != "/a..b/.c/" || seen[1] != "/http://x/y" || seen[2] != "/a//" {
+	if len(seen) != 4 || seen[0] != "/a..b/.c/" || seen[1] != "/http://x/y" || seen[2] != "/a//" || seen[3] != "/a;v=1/b" {
 		t.Errorf("upstream saw %q", seen)
 	}
 }

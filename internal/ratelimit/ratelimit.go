@@ -63,9 +63,7 @@ func (tb *TokenBucket) Allow(key string) (bool, int, time.Time) {
 	}
 
 	// Calculate tokens to add based on elapsed time
-	elapsed := now.Sub(b.lastCheck)
-	tokensToAdd := elapsed.Seconds() / tb.window.Seconds() * float64(tb.rate)
-	b.tokens = math.Min(float64(tb.burst), b.tokens+tokensToAdd)
+	b.tokens = tb.tokensAt(b, now)
 	b.lastCheck = now
 
 	if b.tokens < 1 {
@@ -81,14 +79,22 @@ func (tb *TokenBucket) Allow(key string) (bool, int, time.Time) {
 	return true, int(b.tokens), resetAt
 }
 
-// Cleanup removes stale buckets that haven't been accessed within the given TTL.
+// tokensAt returns what a bucket holds at the given time.
+func (tb *TokenBucket) tokensAt(b *bucket, now time.Time) float64 {
+	added := now.Sub(b.lastCheck).Seconds() / tb.window.Seconds() * float64(tb.rate)
+	return math.Min(float64(tb.burst), b.tokens+added)
+}
+
+// Cleanup removes buckets that haven't been accessed within the given TTL. One that
+// is not full again stays: without it the client would start with a full one.
 func (tb *TokenBucket) Cleanup(ttl time.Duration) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	cutoff := time.Now().Add(-ttl)
+	now := time.Now()
+	cutoff := now.Add(-ttl)
 	for key, b := range tb.buckets {
-		if b.lastCheck.Before(cutoff) {
+		if b.lastCheck.Before(cutoff) && tb.tokensAt(b, now) >= float64(tb.burst) {
 			delete(tb.buckets, key)
 		}
 	}

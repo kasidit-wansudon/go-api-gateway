@@ -85,7 +85,7 @@ func TestTokenBucket_ResetAt(t *testing.T) {
 }
 
 func TestTokenBucket_Cleanup(t *testing.T) {
-	tb := NewTokenBucket(10, 5, time.Second)
+	tb := NewTokenBucket(10000, 5, time.Second) // full again at once
 
 	tb.Allow("client-1")
 	tb.Allow("client-2")
@@ -105,6 +105,26 @@ func TestTokenBucket_Cleanup(t *testing.T) {
 
 	if tb.Len() != 0 {
 		t.Errorf("expected 0 buckets after cleanup, got %d", tb.Len())
+	}
+}
+
+func TestTokenBucket_CleanupKeepsUsedUpLimits(t *testing.T) {
+	tb := NewTokenBucket(5, 5, time.Hour)
+	for i := 0; i < 5; i++ {
+		tb.Allow("client")
+	}
+	idle := func(d time.Duration) {
+		tb.buckets["client"].lastCheck = tb.buckets["client"].lastCheck.Add(-d)
+		tb.Cleanup(10 * time.Minute)
+	}
+
+	idle(11 * time.Minute) // 5 per hour: not even one token is back
+	if allowed, _, _ := tb.Allow("client"); allowed {
+		t.Error("the clean-up gave a client its limit back")
+	}
+	idle(61 * time.Minute)
+	if tb.Len() != 0 {
+		t.Error("a full bucket was not removed")
 	}
 }
 

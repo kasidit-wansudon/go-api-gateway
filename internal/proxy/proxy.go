@@ -156,6 +156,12 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 			}
 			pr.Out.Header.Set("X-Gateway-Request-Time", time.Now().UTC().Format(time.RFC3339Nano))
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			for _, name := range ownHeaders {
+				resp.Header.Del(name)
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			r.handleError(w, req, cfg, err)
 		},
@@ -174,6 +180,16 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 		route.handler = r.opts.Validator.Middleware(route.handler)
 	}
 	return route, nil
+}
+
+// ownHeaders are set by the gateway for every answer. The same header from the
+// upstream would be a second value, and browsers refuse two allowed origins.
+var ownHeaders = []string{
+	"Access-Control-Allow-Origin",
+	"Access-Control-Allow-Methods",
+	"Access-Control-Allow-Headers",
+	"Access-Control-Max-Age",
+	"X-Request-Id",
 }
 
 // clientKey identifies the client of a route limit: the token's subject when the

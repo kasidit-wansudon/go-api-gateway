@@ -179,6 +179,32 @@ routes:
 	}
 }
 
+func TestHeadersOfTheGatewayAreNotDoubled(t *testing.T) {
+	srv, _, _ := startGateway(t, `
+admin: {enabled: false}
+routes:
+  - {path: /a, upstream: UPSTREAM}
+`, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://shop.example")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Total")
+		w.Header().Set("X-Request-ID", r.Header.Get("X-Request-ID"))
+	})
+	resp, err := http.Get(srv.URL + "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "*" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want one *", got)
+	}
+	if got := resp.Header.Values("X-Request-ID"); len(got) != 1 || got[0] == "" {
+		t.Errorf("X-Request-ID = %q, want one", got)
+	}
+	if got := resp.Header.Get("Access-Control-Expose-Headers"); got != "X-Total" {
+		t.Errorf("header of the upstream was lost: %q", got)
+	}
+}
+
 func TestStreamedAnswersAreNotHeldBack(t *testing.T) {
 	release := make(chan struct{})
 	srv, _, _ := startGateway(t, `

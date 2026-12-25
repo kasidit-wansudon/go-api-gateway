@@ -34,8 +34,8 @@ type ServerConfig struct {
 	WriteTimeout    time.Duration `mapstructure:"write_timeout"`
 	IdleTimeout     time.Duration `mapstructure:"idle_timeout"`
 	ShutdownTimeout time.Duration `mapstructure:"shutdown_timeout"`
-	// TrustForwardedFor makes the gateway take the client address from
-	// X-Forwarded-For. Only safe behind a proxy that sets the header itself.
+	// TrustForwardedFor makes the gateway take the client address from the last
+	// entry of X-Forwarded-For. Only safe behind a proxy that sets the header itself.
 	TrustForwardedFor bool `mapstructure:"trust_forwarded_for"`
 }
 

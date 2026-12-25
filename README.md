@@ -87,7 +87,7 @@ export GATEWAY_REDIS_ENABLED=true
 export GATEWAY_REDIS_HOST=redis.internal
 ```
 
-If the gateway stands behind another proxy, set `server.trust_forwarded_for: true`; otherwise all clients share the address of that proxy. Leave it off when clients connect directly, because anyone can send the `X-Forwarded-For` header.
+If the gateway stands behind another proxy, set `server.trust_forwarded_for: true`; otherwise all clients share the address of that proxy. The client is then the last entry of `X-Forwarded-For`, the one that this proxy adds; entries before it can be invented by the client. With several proxies in a row, the one in front of the gateway has to put the real client there. Leave the setting off when clients connect directly, because anyone can send the header.
 
 ## Admin API
 

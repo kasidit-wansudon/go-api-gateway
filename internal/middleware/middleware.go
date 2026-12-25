@@ -33,14 +33,16 @@ func WriteError(w http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
-// ClientIP returns the address of the client without its port. The first
-// X-Forwarded-For entry is used only if trustForwarded is set, because any client
-// can send that header.
+// ClientIP returns the address of the client without its port. X-Forwarded-For is
+// used only if trustForwarded is set, because any client can send that header. Its
+// last entry is the one that the proxy in front of the gateway has added; those
+// before it may come from the client.
 func ClientIP(r *http.Request, trustForwarded bool) string {
 	if trustForwarded {
-		first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
-		if first = strings.TrimSpace(first); first != "" {
-			return first
+		// The header may be sent in several lines, which form one list.
+		list := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		if last := strings.TrimSpace(list[strings.LastIndex(list, ",")+1:]); last != "" {
+			return last
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

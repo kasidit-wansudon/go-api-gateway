@@ -45,6 +45,29 @@ func TestRequestID_PreservesExisting(t *testing.T) {
 	}
 }
 
+func TestClientIP(t *testing.T) {
+	for _, tt := range []struct {
+		trust  bool
+		header []string
+		want   string
+	}{
+		{false, []string{"10.9.9.1"}, "192.0.2.1"},
+		{true, nil, "192.0.2.1"},
+		{true, []string{"203.0.113.7"}, "203.0.113.7"},
+		{true, []string{"10.9.9.1, 203.0.113.7"}, "203.0.113.7"}, // the first was sent by the client
+		{true, []string{"10.9.9.1", "203.0.113.7"}, "203.0.113.7"},
+		{true, []string{"10.9.9.1, "}, "192.0.2.1"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, h := range tt.header {
+			req.Header.Add("X-Forwarded-For", h)
+		}
+		if got := ClientIP(req, tt.trust); got != tt.want {
+			t.Errorf("trust=%v %q: got %q, want %q", tt.trust, tt.header, got, tt.want)
+		}
+	}
+}
+
 func TestCORS_Wildcard(t *testing.T) {
 	handler := CORS([]string{"*"}, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

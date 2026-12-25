@@ -33,6 +33,8 @@ func (s State) String() string {
 
 var (
 	ErrCircuitOpen = errors.New("circuit breaker is open")
+	// ErrCaller marks failures of whoever asked, not of the protected service.
+	ErrCaller = errors.New("failure of the caller")
 )
 
 // Breaker implements the circuit breaker pattern.
@@ -62,8 +64,9 @@ func NewBreaker(maxFailures int, resetTimeout time.Duration) *Breaker {
 
 // Execute runs the given function through the circuit breaker.
 // If the circuit is open, it returns ErrCircuitOpen without calling fn.
-// An error that wraps context.Canceled means the caller gave up; it says nothing
-// about the upstream and is counted neither as success nor as failure.
+// An error that wraps context.Canceled means the caller gave up, one that wraps
+// ErrCaller that the caller made a mistake; they say nothing about the upstream and
+// are counted neither as success nor as failure.
 func (b *Breaker) Execute(fn func() error) error {
 	probe, ok := b.allowRequest()
 	if !ok {
@@ -109,7 +112,7 @@ func (b *Breaker) record(probe bool, err error) {
 	if probe && b.state == StateHalfOpen {
 		b.probes--
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrCaller) {
 		return
 	}
 	if !probe && b.state != StateClosed {

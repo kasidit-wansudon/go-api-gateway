@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -192,6 +195,107 @@ func TestCircuitBreakerStopsCallingFailingUpstream(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		if rec := do(r, "GET", "/a"); rec.Code != 200 {
 			t.Errorf("after recovery: got %d", rec.Code)
+		}
+	}
+}
+
+// sendRaw writes a request by hand and returns the status of the answer.
+func sendRaw(t *testing.T, addr, head string, body func(net.Conn)) int {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, head+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	go body(conn)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Errorf("no answer: %v", err)
+		return 0
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestBadUploadsDoNotOpenTheCircuit(t *testing.T) {
+	up := newUpstream(t, func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/slow" {
+			time.Sleep(120 * time.Millisecond)
+		}
+	})
+	r := newRouter(t, Options{}, config.RouteConfig{
+		Path: "/a", Upstream: up, Timeout: 400 * time.Millisecond,
+		CircuitBreaker: config.CircuitConfig{Enabled: true, MaxFailures: 3, ResetTimeout: time.Minute},
+	}, config.RouteConfig{
+		Path: "/slow", Upstream: up, Timeout: 400 * time.Millisecond,
+		CircuitBreaker: config.CircuitConfig{Enabled: true, MaxFailures: 1, ResetTimeout: time.Minute},
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	for i := 0; i < 3; i++ {
+		got := sendRaw(t, addr, "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked", func(c net.Conn) {
+			_, _ = io.WriteString(c, "ZZZ\r\n")
+		})
+		if got != http.StatusBadRequest {
+			t.Errorf("invalid chunk: got %d, want 400", got)
+		}
+		got = sendRaw(t, addr, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1000", func(c net.Conn) {
+			for {
+				if _, err := io.WriteString(c, "x"); err != nil {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+		if got != http.StatusRequestTimeout {
+			t.Errorf("slow body: got %d, want 408", got)
+		}
+	}
+
+	// A body that is complete just before the timeout leaves the upstream no time.
+	got := sendRaw(t, addr, "POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 1", func(c net.Conn) {
+		time.Sleep(350 * time.Millisecond)
+		_, _ = io.WriteString(c, "x")
+	})
+	if got != http.StatusRequestTimeout {
+		t.Errorf("late body: got %d, want 408", got)
+	}
+	resp, err := http.Post(srv.URL+"/a", "text/plain", strings.NewReader("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("a normal request after bad ones: got %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestUpstreamThatHangsAfterAnUploadOpensTheCircuit(t *testing.T) {
+	release := make(chan struct{})
+	up := newUpstream(t, func(http.ResponseWriter, *http.Request) { <-release })
+	defer close(release)
+	r := newRouter(t, Options{}, config.RouteConfig{
+		Path: "/a", Upstream: up, Timeout: 400 * time.Millisecond,
+		CircuitBreaker: config.CircuitConfig{Enabled: true, MaxFailures: 1, ResetTimeout: time.Minute},
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	for _, want := range []int{http.StatusGatewayTimeout, http.StatusServiceUnavailable} {
+		// Small enough to be read by the gateway completely: only the upstream is slow.
+		resp, err := http.Post(srv.URL+"/a", "text/plain", strings.NewReader("hello"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("got %d, want %d", resp.StatusCode, want)
 		}
 	}
 }

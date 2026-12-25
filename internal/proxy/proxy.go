@@ -117,10 +117,10 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 		return nil, fmt.Errorf("invalid upstream URL %q: %w", cfg.Upstream, err)
 	}
 
-	transport := r.transport
+	var transport http.RoundTripper = bodyTransport{next: r.transport}
 	if cfg.CircuitBreaker.Enabled {
 		transport = &breakerTransport{
-			next:     r.transport,
+			next:     transport,
 			breaker:  circuit.NewBreaker(cfg.CircuitBreaker.MaxFailures, cfg.CircuitBreaker.ResetTimeout),
 			recorder: r.opts.Recorder,
 			route:    cfg.Path,
@@ -184,11 +184,16 @@ func ensureSlash(p string) string {
 	return p
 }
 
-// withTimeout limits a request, and moves the server's write deadline so that a
-// route may take longer than server.write_timeout.
+// withTimeout limits a request, and moves the server's deadlines so that a route may
+// take longer than server.read_timeout and server.write_timeout.
 func withTimeout(next http.Handler, timeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+		conn := http.NewResponseController(w)
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+		if req.Body != nil && req.Body != http.NoBody {
+			// A little after the timeout, which has to be the one that is noticed.
+			_ = conn.SetReadDeadline(time.Now().Add(timeout + 100*time.Millisecond))
+		}
 		ctx, cancel := context.WithTimeout(req.Context(), timeout)
 		defer cancel()
 		next.ServeHTTP(w, req.WithContext(ctx))
@@ -199,7 +204,7 @@ func withTimeout(next http.Handler, timeout time.Duration) http.Handler {
 var errUpstreamStatus = errors.New("upstream answered with a server error")
 
 // breakerTransport sends requests through a circuit breaker. Connection errors,
-// timeouts and 5xx answers count as failures.
+// timeouts and 5xx answers count as failures, broken or slow requests do not.
 type breakerTransport struct {
 	next     http.RoundTripper
 	breaker  *circuit.Breaker
@@ -348,6 +353,10 @@ func (r *Router) handleError(w http.ResponseWriter, req *http.Request, cfg confi
 	case errors.Is(err, circuit.ErrCircuitOpen):
 		status, kind, message = http.StatusServiceUnavailable, "circuit_open", "upstream temporarily disabled after repeated failures"
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(cfg.CircuitBreaker.ResetTimeout.Seconds()))))
+	case errors.Is(err, errBrokenBody):
+		status, kind, message = http.StatusBadRequest, "client_body", "request body could not be read"
+	case errors.Is(err, errSlowBody):
+		status, kind, message = http.StatusRequestTimeout, "client_timeout", "request body took too long"
 	case errors.Is(err, context.DeadlineExceeded):
 		status, kind, message = http.StatusGatewayTimeout, "timeout", "upstream timed out"
 	case errors.Is(err, context.Canceled):

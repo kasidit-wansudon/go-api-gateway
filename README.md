@@ -6,10 +6,10 @@ Portfolio project, written in March 2026 and completed in December 2026. It runs
 
 ## What it does
 
-- **Reverse proxy**: routes by path, the longest matching path wins (`/users` matches `/users/1`, not `/users-export`); optional prefix stripping, allowed methods and timeout per route
+- **Reverse proxy**: routes by path, the longest matching path wins (`/users` matches `/users/1`, not `/users-export`); optional prefix stripping, allowed methods and timeout per route. Paths with `.` or `..` segments, or with a `//` that would lead to another route, get a 400
 - **JWT authentication**: routes with `auth_required` accept only valid HMAC tokens that carry an expiry; the gateway refuses to start if such a route exists and no secret is set
 - **Rate limiting**: token bucket, one limit for everything and one per route, counted per client address or, with a token, per user. In memory, or in Redis when several gateways share their limits
-- **Circuit breaker** per route: after repeated connection errors, timeouts or 5xx answers the upstream gets a pause (503), then one request tests whether it is back
+- **Circuit breaker** per route: after repeated connection errors, timeouts or 5xx answers the upstream gets a pause (503), then one request tests whether it is back. Broken or slow uploads of clients (400, 408) do not count
 - **Admin API**: list, add and remove routes and reload the file without a restart
 - **Prometheus metrics**, structured logs, request IDs, CORS headers (any origin), panic recovery, graceful shutdown, `/health` and `/ready`
 

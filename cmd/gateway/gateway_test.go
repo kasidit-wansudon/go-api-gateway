@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,32 @@ routes:
 	}
 	if got[0] != 200 || got[1] != 200 || got[2] != http.StatusTooManyRequests {
 		t.Errorf("got %v, want [200 200 429]", got)
+	}
+}
+
+func TestHangingRedisDoesNotHoldRequests(t *testing.T) {
+	// Accepts connections and never answers, like a frozen server.
+	redis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer redis.Close()
+	srv, _, _ := startGateway(t, `
+admin: {enabled: false}
+rate_limit: {rate: 1, burst: 1, window: 1h}
+redis: {enabled: true, host: 127.0.0.1, port: `+strconv.Itoa(redis.Addr().(*net.TCPAddr).Port)+`}
+routes:
+  - {path: /a, upstream: UPSTREAM}
+`, func(http.ResponseWriter, *http.Request) {})
+
+	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		start := time.Now()
+		if status, _ := get(t, srv.URL+"/a"); status != want {
+			t.Errorf("got %d, want %d", status, want)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("answer took %s", took)
+		}
 	}
 }
 

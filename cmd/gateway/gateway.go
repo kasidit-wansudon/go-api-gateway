@@ -38,6 +38,9 @@ func newGateway(cfg *config.Config, logger zerolog.Logger) (*gateway, error) {
 			Addr:     cfg.Redis.Addr(),
 			Password: cfg.Redis.Password,
 			DB:       cfg.Redis.DB,
+			// Without this a Redis that hangs would hold every request for seconds,
+			// although the limiters wait only a moment before they count in memory.
+			ContextTimeoutEnabled: true,
 		})
 	}
 

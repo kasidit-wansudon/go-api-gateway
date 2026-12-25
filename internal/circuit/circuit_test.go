@@ -1,6 +1,7 @@
 package circuit
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -149,5 +150,43 @@ func TestState_String(t *testing.T) {
 		if got := tt.state.String(); got != tt.want {
 			t.Errorf("State(%d).String() = %q, want %q", tt.state, got, tt.want)
 		}
+	}
+}
+
+func TestBreaker_HalfOpenLetsOneProbeThrough(t *testing.T) {
+	cb := NewBreaker(1, 10*time.Millisecond)
+	_ = cb.Execute(func() error { return errUpstream })
+	time.Sleep(20 * time.Millisecond)
+
+	_ = cb.Execute(func() error {
+		if err := cb.Execute(func() error { return nil }); !errors.Is(err, ErrCircuitOpen) {
+			t.Errorf("second request during the probe: %v", err)
+		}
+		return nil
+	})
+	if cb.CurrentState() != StateClosed {
+		t.Errorf("state after a good probe: %s", cb.CurrentState())
+	}
+}
+
+func TestBreaker_CancelledRequestsDoNotCount(t *testing.T) {
+	cb := NewBreaker(1, 10*time.Millisecond)
+	_ = cb.Execute(func() error { return context.Canceled })
+	if cb.CurrentState() != StateClosed {
+		t.Fatal("a cancelled request opened the circuit")
+	}
+
+	_ = cb.Execute(func() error { return errUpstream })
+	time.Sleep(20 * time.Millisecond)
+	_ = cb.Execute(func() error { return context.Canceled }) // gives the probe slot back
+	if err := cb.Execute(func() error { return nil }); err != nil {
+		t.Errorf("probe after a cancelled probe: %v", err)
+	}
+}
+
+func BenchmarkBreaker_Execute(b *testing.B) {
+	cb := NewBreaker(5, time.Minute)
+	for b.Loop() {
+		_ = cb.Execute(func() error { return nil })
 	}
 }

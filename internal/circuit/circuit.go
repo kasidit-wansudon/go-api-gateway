@@ -1,8 +1,9 @@
-// Package circuit implements the circuit breaker pattern with exponential backoff
+// Package circuit implements the circuit breaker pattern
 // to protect upstream services from cascading failures.
 package circuit
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -43,7 +44,8 @@ type Breaker struct {
 	maxFailures  int
 	resetTimeout time.Duration
 	lastFailure  time.Time
-	halfOpenMax  int // max requests allowed in half-open state
+	halfOpenMax  int // max probe requests in flight in half-open state
+	probes       int // probe requests in flight
 }
 
 // NewBreaker creates a new circuit breaker.
@@ -60,91 +62,82 @@ func NewBreaker(maxFailures int, resetTimeout time.Duration) *Breaker {
 
 // Execute runs the given function through the circuit breaker.
 // If the circuit is open, it returns ErrCircuitOpen without calling fn.
+// An error that wraps context.Canceled means the caller gave up; it says nothing
+// about the upstream and is counted neither as success nor as failure.
 func (b *Breaker) Execute(fn func() error) error {
-	if !b.allowRequest() {
+	probe, ok := b.allowRequest()
+	if !ok {
 		return ErrCircuitOpen
 	}
 
 	err := fn()
-
-	if err != nil {
-		b.recordFailure()
-		return err
-	}
-
-	b.recordSuccess()
-	return nil
+	b.record(probe, err)
+	return err
 }
 
-// allowRequest checks if a request is allowed based on the current state.
-func (b *Breaker) allowRequest() bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	switch b.state {
-	case StateClosed:
-		return true
-	case StateOpen:
-		// Check if reset timeout has elapsed
-		if time.Since(b.lastFailure) > b.resetTimeout {
-			// Upgrade lock to transition to half-open
-			b.mu.RUnlock()
-			b.mu.Lock()
-			// Double-check after acquiring write lock
-			if b.state == StateOpen && time.Since(b.lastFailure) > b.resetTimeout {
-				b.state = StateHalfOpen
-				b.successes = 0
-			}
-			b.mu.Unlock()
-			b.mu.RLock()
-			return b.state == StateHalfOpen
-		}
-		return false
-	case StateHalfOpen:
-		return true
-	default:
-		return false
-	}
-}
-
-// recordFailure records a failed request.
-func (b *Breaker) recordFailure() {
+// allowRequest checks if a request is allowed based on the current state and
+// whether it is a probe that decides if the circuit closes again.
+func (b *Breaker) allowRequest() (probe, allowed bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.state == StateOpen {
+		if time.Since(b.lastFailure) <= b.resetTimeout {
+			return false, false
+		}
+		b.state = StateHalfOpen
+		b.successes = 0
+		b.probes = 0
+	}
+
+	if b.state == StateHalfOpen {
+		if b.probes >= b.halfOpenMax {
+			return false, false
+		}
+		b.probes++
+		return true, true
+	}
+
+	return false, true
+}
+
+// record applies the result of a request to the breaker state.
+func (b *Breaker) record(probe bool, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if probe && b.state == StateHalfOpen {
+		b.probes--
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if !probe && b.state != StateClosed {
+		// Started before the circuit opened: too old to decide anything.
+		return
+	}
+
+	if err == nil {
+		b.failures = 0
+		if b.state == StateHalfOpen {
+			b.successes++
+			if b.successes >= b.halfOpenMax {
+				b.state = StateClosed
+				b.successes = 0
+			}
+		}
+		return
+	}
+
 	b.failures++
 	b.lastFailure = time.Now()
-
-	switch b.state {
-	case StateClosed:
-		if b.failures >= b.maxFailures {
-			b.state = StateOpen
-		}
-	case StateHalfOpen:
+	if b.state == StateHalfOpen || b.failures >= b.maxFailures {
 		b.state = StateOpen
 		b.failures = 0
 	}
 }
 
-// recordSuccess records a successful request.
-func (b *Breaker) recordSuccess() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	switch b.state {
-	case StateHalfOpen:
-		b.successes++
-		if b.successes >= b.halfOpenMax {
-			b.state = StateClosed
-			b.failures = 0
-			b.successes = 0
-		}
-	case StateClosed:
-		b.failures = 0
-	}
-}
-
-// State returns the current state of the circuit breaker.
+// CurrentState returns the current state of the circuit breaker.
 func (b *Breaker) CurrentState() State {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -165,4 +158,5 @@ func (b *Breaker) Reset() {
 	b.state = StateClosed
 	b.failures = 0
 	b.successes = 0
+	b.probes = 0
 }

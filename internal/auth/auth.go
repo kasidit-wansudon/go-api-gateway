@@ -12,9 +12,9 @@ import (
 )
 
 var (
-	ErrMissingToken   = errors.New("missing authorization token")
-	ErrInvalidToken   = errors.New("invalid or expired token")
-	ErrInvalidClaims  = errors.New("invalid token claims")
+	ErrMissingToken  = errors.New("missing authorization token")
+	ErrInvalidToken  = errors.New("invalid or expired token")
+	ErrInvalidClaims = errors.New("invalid token claims")
 )
 
 // Claims represents the JWT claims structure used by the gateway.
@@ -38,8 +38,17 @@ func NewValidator(secret, issuer string) *Validator {
 	}
 }
 
+// Configured reports whether a signing secret is set. Without one every caller
+// could sign tokens that pass validation.
+func (v *Validator) Configured() bool {
+	return len(v.secret) > 0
+}
+
 // ValidateToken parses and validates a JWT token string.
 func (v *Validator) ValidateToken(tokenStr string) (*Claims, error) {
+	if !v.Configured() {
+		return nil, fmt.Errorf("%w: no signing secret configured", ErrInvalidToken)
+	}
 	claims := &Claims{}
 
 	token, err := jwt.ParseWithClaims(tokenStr, claims, func(token *jwt.Token) (interface{}, error) {
@@ -47,7 +56,7 @@ func (v *Validator) ValidateToken(tokenStr string) (*Claims, error) {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return v.secret, nil
-	})
+	}, jwt.WithExpirationRequired())
 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
@@ -102,13 +111,13 @@ func (v *Validator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tokenStr, err := ExtractToken(r)
 		if err != nil {
-			http.Error(w, `{"error":"missing or invalid authorization header"}`, http.StatusUnauthorized)
+			unauthorized(w, "missing or invalid authorization header")
 			return
 		}
 
 		claims, err := v.ValidateToken(tokenStr)
 		if err != nil {
-			http.Error(w, `{"error":"invalid or expired token"}`, http.StatusUnauthorized)
+			unauthorized(w, "invalid or expired token")
 			return
 		}
 
@@ -116,4 +125,11 @@ func (v *Validator) Middleware(next http.Handler) http.Handler {
 		ctx := withClaims(r.Context(), claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func unauthorized(w http.ResponseWriter, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	w.WriteHeader(http.StatusUnauthorized)
+	fmt.Fprintf(w, "{\"error\":%q}\n", message)
 }

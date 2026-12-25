@@ -1,336 +1,147 @@
-<div align="center">
+# Go API Gateway
 
-# 🚀 Go API Gateway
+A small API gateway in Go: one entry point that sends requests to several HTTP services and applies the rules of each route on the way.
 
-**High-performance API Gateway & Rate Limiter built in Go**
+Portfolio project, written in March 2026 and completed in December 2026. It runs and is tested, but it has not carried production traffic.
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/kasidit-wansudon/go-api-gateway/ci.yml?branch=main&style=for-the-badge&logo=github)](https://github.com/kasidit-wansudon/go-api-gateway/actions)
-[![Coverage](https://img.shields.io/codecov/c/github/kasidit-wansudon/go-api-gateway?style=for-the-badge&logo=codecov)](https://codecov.io/gh/kasidit-wansudon/go-api-gateway)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
-[![Go Report Card](https://goreportcard.com/badge/github.com/kasidit-wansudon/go-api-gateway?style=for-the-badge)](https://goreportcard.com/report/github.com/kasidit-wansudon/go-api-gateway)
+## What it does
 
-*A production-ready API gateway featuring dynamic routing, token bucket rate limiting, JWT authentication, circuit breakers, and Prometheus metrics — designed for cloud-native microservice architectures.*
+- **Reverse proxy**: routes by path, the longest matching path wins (`/users` matches `/users/1`, not `/users-export`); optional prefix stripping, allowed methods and timeout per route
+- **JWT authentication**: routes with `auth_required` accept only valid HMAC tokens that carry an expiry; the gateway refuses to start if such a route exists and no secret is set
+- **Rate limiting**: token bucket, one limit for everything and one per route, counted per client address or, with a token, per user. In memory, or in Redis when several gateways share their limits
+- **Circuit breaker** per route: after repeated connection errors, timeouts or 5xx answers the upstream gets a pause (503), then one request tests whether it is back
+- **Admin API**: list, add and remove routes and reload the file without a restart
+- **Prometheus metrics**, structured logs, request IDs, CORS headers (any origin), panic recovery, graceful shutdown, `/health` and `/ready`
 
-</div>
+Every request passes: recovery → request ID → log → metrics → CORS → global limit → route → allowed methods → JWT → route limit → timeout → circuit breaker → upstream.
 
----
+## Quick start
 
-## Architecture
-
-```
-                          ┌─────────────────────────────────────────────────────┐
-                          │                  Go API Gateway                      │
-                          │                                                     │
-    Clients               │  ┌──────────┐  ┌──────────┐  ┌────────────────┐    │     Upstreams
-   ─────────►  :8080  ────┼──┤ Request  ├──┤  Auth    ├──┤  Rate Limiter  ├──┐ │
-                          │  │   ID     │  │  (JWT)   │  │ (Token Bucket) │  │ │
-                          │  └──────────┘  └──────────┘  └────────────────┘  │ │
-                          │                                                   │ │  ┌──────────────┐
-                          │  ┌──────────┐  ┌──────────┐  ┌────────────────┐  │ ├──► User Service │
-                          │  │  CORS    │  │ Logging  │  │   Recovery     │  │ │  └──────────────┘
-                          │  │          │  │(zerolog) │  │  (panic safe)  │  │ │  ┌──────────────┐
-                          │  └──────────┘  └──────────┘  └────────────────┘  │ ├──► Product Svc  │
-                          │                                                   │ │  └──────────────┘
-                          │  ┌──────────────────────────────────────────────┐ │ │  ┌──────────────┐
-                          │  │          Reverse Proxy Router                │◄┘ └──► Order Svc   │
-                          │  │  (path-based routing, prefix strip, LPM)    │   │  └──────────────┘
-                          │  └─────────────────┬───────────────────────────┘   │
-                          │                    │                               │
-                          │          ┌─────────┴─────────┐                     │
-                          │          │  Circuit Breaker   │                     │
-                          │          │  (per upstream)    │                     │
-                          │          └───────────────────┘                     │
-                          └─────────────────────────────────────────────────────┘
-                                  │              │               │
-                              :9090          :9091           :6379
-                            Prometheus     Admin API         Redis
-                             Metrics       (routes,        (rate limit
-                                          config)          storage)
-```
-
-## Features
-
-- [x] **Reverse Proxy** — Dynamic path-based routing with longest-prefix matching
-- [x] **Rate Limiting** — Token bucket algorithm with per-client tracking
-- [x] **JWT Authentication** — HMAC-SHA256 token validation middleware
-- [x] **Circuit Breaker** — Protects upstreams with open/half-open/closed states
-- [x] **Middleware Chain** — Request ID, CORS, logging, panic recovery, metrics
-- [x] **Admin REST API** — Runtime route management, config reload, health checks
-- [x] **Prometheus Metrics** — Request count, latency histograms, error rates
-- [x] **Structured Logging** — JSON-formatted logs via zerolog
-- [x] **Graceful Shutdown** — Clean connection draining on SIGINT/SIGTERM
-- [x] **Hot Config Reload** — Update routes without restarting the gateway
-- [x] **Health Checks** — `/health` and `/ready` endpoints for orchestrators
-- [x] **Docker Ready** — Multi-stage build producing ~15MB scratch image
-- [ ] **Sliding Window Rate Limiting** — Redis-backed distributed limiting (planned)
-- [ ] **Plugin System** — Custom middleware via Go plugins (planned)
-- [ ] **Request/Response Transformation** — Header/body manipulation (planned)
-
-## Quick Start
-
-### Docker Compose (recommended)
+Needs Go 1.26 (Go 1.21 or newer downloads it by itself).
 
 ```bash
-git clone https://github.com/kasidit-wansudon/go-api-gateway.git
-cd go-api-gateway
-
-# Start gateway + Redis + PostgreSQL + Prometheus + Grafana
-docker compose -f deployments/docker-compose.yml up -d
-
-# Verify health
-curl http://localhost:9091/health
-# {"service":"go-api-gateway","status":"healthy"}
-```
-
-**Service endpoints after startup:**
-
-| Service    | URL                          | Description           |
-|------------|------------------------------|-----------------------|
-| Gateway    | `http://localhost:8080`      | Proxy endpoint        |
-| Admin API  | `http://localhost:9091`      | Route management      |
-| Metrics    | `http://localhost:9090`      | Prometheus metrics    |
-| Prometheus | `http://localhost:9092`      | Prometheus UI         |
-| Grafana    | `http://localhost:3000`      | Dashboards (admin/admin) |
-| Redis      | `localhost:6379`             | Rate limit storage    |
-| PostgreSQL | `localhost:5432`             | API key management    |
-
-### Build from Source
-
-```bash
-# Prerequisites: Go 1.22+
 make build
-./bin/gateway --config configs/gateway.yaml
+
+# terminal 1: something to send requests to
+mkdir -p /tmp/site && echo hello > /tmp/site/index.html
+python3 -m http.server 8001 --directory /tmp/site
+
+# terminal 2
+./bin/gateway --config configs/gateway.local.yaml
+
+# terminal 3
+curl localhost:8080/public/        # hello; the sixth request in a row gets 429
+curl localhost:8080/private/       # 401
+TOKEN=$(./bin/gateway --config configs/gateway.local.yaml --issue-token alice)
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/private/
 ```
 
-## Configuration Reference
+With Docker, including Redis, Prometheus, Grafana and three example services:
 
-Configuration is loaded from YAML with environment variable overrides (prefix: `GATEWAY_`).
+```bash
+docker compose -f deployments/docker-compose.yml up -d --build
+curl localhost:8080/api/v1/products
+```
+
+| Service    | Address                 |                                                      |
+|------------|-------------------------|------------------------------------------------------|
+| Gateway    | `http://localhost:8080` |                                                      |
+| Metrics    | `http://localhost:9090` | `/metrics`                                           |
+| Admin API  | `http://localhost:9091` | needs `X-API-Key`                                    |
+| Prometheus | `http://localhost:9092` |                                                      |
+| Grafana    | `http://localhost:3000` | admin/admin, Prometheus is connected, no dashboards  |
+
+The compose file is for trying things out. Set `JWT_SECRET` and `ADMIN_API_KEY` before anyone else can reach it.
+
+## Configuration
+
+See [configs/gateway.yaml](configs/gateway.yaml) for a complete file. One route:
 
 ```yaml
-server:
-  host: 0.0.0.0
-  port: 8080
-  read_timeout: 15s
-  write_timeout: 15s
-  idle_timeout: 60s
-  shutdown_timeout: 30s
-
-logging:
-  level: info        # debug | info | warn | error
-  format: json       # json | console
-
-redis:
-  host: localhost
-  port: 6379
-  password: ""
-  db: 0
-
-auth:
-  jwt_secret: your-secret-key    # Override: GATEWAY_AUTH_JWT_SECRET
-  jwt_issuer: go-api-gateway
-  token_expiry: 24h
-
-metrics:
-  enabled: true
-  path: /metrics
-  port: 9090
-
-admin:
-  enabled: true
-  port: 9091
-  api_key: admin-secret-key      # Override: GATEWAY_ADMIN_API_KEY
-
 routes:
   - path: /api/v1/users
     upstream: http://user-service:8001
-    methods: [GET, POST, PUT, DELETE]
-    strip_prefix: true
+    methods: [GET, POST]      # empty: all
+    strip_prefix: true        # the upstream sees /1 instead of /api/v1/users/1
     auth_required: true
     timeout: 10s
     rate_limit:
       enabled: true
-      rate: 100          # requests per window
-      burst: 20          # max burst
+      rate: 100               # requests per window
+      burst: 20               # requests at once
       window: 1m
     circuit_breaker:
       enabled: true
-      max_failures: 5
-      timeout: 30s
-      reset_timeout: 60s
+      max_failures: 5         # in a row
+      reset_timeout: 60s      # pause before the next try
 ```
 
-### Environment Variable Overrides
-
-All config values can be overridden via environment variables with the `GATEWAY_` prefix:
+Every setting outside `routes` can come from the environment, with the prefix `GATEWAY_` and `_` for each level:
 
 ```bash
-export GATEWAY_SERVER_PORT=9000
-export GATEWAY_AUTH_JWT_SECRET=production-secret
+export GATEWAY_AUTH_JWT_SECRET=...
+export GATEWAY_ADMIN_API_KEY=...
+export GATEWAY_REDIS_ENABLED=true
 export GATEWAY_REDIS_HOST=redis.internal
-export GATEWAY_LOGGING_LEVEL=debug
 ```
+
+If the gateway stands behind another proxy, set `server.trust_forwarded_for: true`; otherwise all clients share the address of that proxy. Leave it off when clients connect directly, because anyone can send the `X-Forwarded-For` header.
 
 ## Admin API
 
-The admin API runs on a separate port (default: `9091`) and requires an API key for authenticated endpoints.
-
-### Endpoints
-
 ```
-GET    /health                         # Public health check
-GET    /api/v1/health                  # Authenticated health check
-GET    /api/v1/ready                   # Readiness probe
-GET    /api/v1/routes                  # List all routes
-POST   /api/v1/routes                  # Add a route
-DELETE /api/v1/routes/{path}           # Remove a route
-POST   /api/v1/config/reload           # Hot-reload configuration
+GET    /health, /ready           without key, for orchestrators
+GET    /api/v1/routes            list
+POST   /api/v1/routes            add or replace
+DELETE /api/v1/routes/{path}     remove
+POST   /api/v1/config/reload     make the routes equal to the file again
 ```
-
-### Examples
 
 ```bash
-# List all registered routes
-curl -H "X-API-Key: admin-secret-key" http://localhost:9091/api/v1/routes
-
-# Add a new route at runtime
-curl -X POST http://localhost:9091/api/v1/routes \
-  -H "X-API-Key: admin-secret-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "path": "/api/v1/payments",
-    "upstream": "http://payment-service:8004",
-    "methods": ["GET", "POST"],
-    "strip_prefix": true
-  }'
-
-# Reload configuration from disk
-curl -X POST -H "X-API-Key: admin-secret-key" \
-  http://localhost:9091/api/v1/config/reload
+curl -X POST localhost:9091/api/v1/routes \
+  -H "X-API-Key: $GATEWAY_ADMIN_API_KEY" \
+  -d '{"path": "/pay", "upstream": "http://payments:8004", "auth_required": true, "timeout": "10s"}'
 ```
+
+Routes added here live in memory: a reload or restart brings back those of the file. A reload changes routes only; ports, secrets and the global limit need a restart. An invalid file is refused and the running routes stay.
 
 ## Metrics
 
-When metrics are enabled, the gateway exposes Prometheus-compatible metrics at `:9090/metrics`:
+| Metric                                  | Labels                   |
+|-----------------------------------------|--------------------------|
+| `gateway_http_requests_total`           | method, path, status     |
+| `gateway_http_request_duration_seconds` | method, path             |
+| `gateway_http_response_size_bytes`      | method, path             |
+| `gateway_http_active_requests`          | method                   |
+| `gateway_upstream_errors_total`         | upstream, error_type     |
+| `gateway_circuit_breaker_state`         | route (0 closed, 1 open, 2 half-open) |
 
-| Metric                                  | Type      | Description                              |
-|-----------------------------------------|-----------|------------------------------------------|
-| `gateway_http_requests_total`           | Counter   | Total HTTP requests by method/path/status |
-| `gateway_http_request_duration_seconds` | Histogram | Request latency distribution              |
-| `gateway_http_active_requests`          | Gauge     | Currently in-flight requests              |
-| `gateway_upstream_errors_total`         | Counter   | Upstream error count by type              |
-| `gateway_circuit_breaker_state`         | Gauge     | Circuit state (0=closed, 1=open, 2=half) |
-
-## Project Structure
-
-```
-go-api-gateway/
-├── cmd/gateway/
-│   └── main.go              # Entry point, server lifecycle, graceful shutdown
-├── internal/
-│   ├── config/              # YAML config loader with Viper, hot-reload
-│   ├── proxy/               # Reverse proxy with dynamic routing (LPM)
-│   ├── ratelimit/           # Token bucket rate limiter (in-memory)
-│   ├── auth/                # JWT validation, claims context, middleware
-│   ├── circuit/             # Circuit breaker (closed → open → half-open)
-│   ├── middleware/          # Request ID, CORS, logging, recovery, metrics
-│   ├── admin/               # Admin REST API (gorilla/mux)
-│   └── metrics/             # Prometheus metric recording
-├── pkg/cache/               # Redis client wrapper
-├── configs/
-│   └── gateway.yaml         # Sample configuration
-├── deployments/
-│   ├── Dockerfile           # Multi-stage scratch build
-│   ├── docker-compose.yml   # Full stack (gateway + redis + postgres + prometheus + grafana)
-│   └── prometheus.yml       # Prometheus scrape config
-├── .github/workflows/
-│   └── ci.yml               # Lint → Test → Build → Docker
-├── Makefile                 # build, test, lint, docker, run targets
-├── go.mod
-└── README.md
-```
+`path` is the path of the route, not of the request.
 
 ## Development
 
 ```bash
-# Run all tests
-make test
-
-# Run tests with coverage report
-make test-cover
-
-# Run benchmarks
+make test    # with the race detector; needs no Redis
+make lint    # go vet and formatting
 make bench
-
-# Format and vet
-make lint
-
-# Build and run locally
-make run
-
-# Build Docker image
-make docker
 ```
 
-## Benchmarks
+```
+cmd/gateway/          start, shutdown, wiring of all parts
+internal/config/      YAML file, environment, validation
+internal/proxy/       routes and forwarding
+internal/auth/        JWT
+internal/ratelimit/   token bucket in memory and in Redis
+internal/circuit/     circuit breaker
+internal/middleware/  request ID, logging, CORS, recovery, limits, metrics
+internal/admin/       admin API
+internal/metrics/     Prometheus
+```
 
-> Benchmarked on Apple M2 Pro / Go 1.22 / Linux
+## What it does not do
 
-| Component        | Operation       | ops/sec       | ns/op  | allocs/op |
-|------------------|-----------------|---------------|--------|-----------|
-| Token Bucket     | Allow (single)  | 30,000,000+   | ~33    | 0         |
-| Token Bucket     | Allow (parallel)| 10,000,000+   | ~100   | 0         |
-| Circuit Breaker  | Execute (closed)| 50,000,000+   | ~20    | 0         |
-| Reverse Proxy    | Route lookup    | 20,000,000+   | ~50    | 0         |
-
-**Target production performance:**
-- **10,000+ RPS** with < 5ms p99 latency
-- **Zero-downtime** configuration reload
-- **90%+ test coverage** on core packages
-
-## Tech Stack
-
-| Technology        | Purpose                           |
-|-------------------|-----------------------------------|
-| **Go 1.22+**      | Core language (net/http, goroutines) |
-| **Redis**          | Rate limiting, caching            |
-| **PostgreSQL**     | API key management, analytics     |
-| **Prometheus**     | Metrics collection                |
-| **Grafana**        | Monitoring dashboards             |
-| **Docker**         | Containerization                  |
-| **GitHub Actions** | CI/CD pipeline                    |
-| **zerolog**        | Structured JSON logging           |
-| **Viper**          | Configuration management          |
-| **gorilla/mux**    | Admin API routing                 |
-
-## Contributing
-
-Contributions are welcome! Please follow these steps:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Write tests for your changes
-4. Ensure all tests pass (`make test`)
-5. Run linting (`make lint`)
-6. Commit your changes (`git commit -m 'Add amazing feature'`)
-7. Push to the branch (`git push origin feature/amazing-feature`)
-8. Open a Pull Request
-
-### Code Style
-
-- Follow standard Go conventions ([Effective Go](https://go.dev/doc/effective_go))
-- Use `go fmt` and `go vet` before committing
-- Write table-driven tests where appropriate
-- Keep functions focused and under 50 lines when possible
+No TLS (put it behind a load balancer), no load balancing between copies of one service, no login (it checks tokens, it does not manage users), no plugins, no rewriting of request or response bodies.
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
-
----
-
-<div align="center">
-
-**Built with ❤️ by [Kasidit Wansudon](https://github.com/kasidit-wansudon)**
-
-</div>
+[MIT](LICENSE)

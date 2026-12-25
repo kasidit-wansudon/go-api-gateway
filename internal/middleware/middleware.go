@@ -3,9 +3,13 @@
 package middleware
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,11 +26,35 @@ func Chain(h http.Handler, middlewares ...func(http.Handler) http.Handler) http.
 	return h
 }
 
+// WriteError answers with a JSON error body.
+func WriteError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+// ClientIP returns the address of the client without its port. The first
+// X-Forwarded-For entry is used only if trustForwarded is set, because any client
+// can send that header.
+func ClientIP(r *http.Request, trustForwarded bool) string {
+	if trustForwarded {
+		first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
+		if first = strings.TrimSpace(first); first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 // RequestID injects a unique request ID into each request via the X-Request-ID header.
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
+		if requestID == "" || len(requestID) > 128 {
 			requestID = uuid.New().String()
 		}
 
@@ -41,6 +69,7 @@ func RequestID(next http.Handler) http.Handler {
 type responseWriter struct {
 	http.ResponseWriter
 	status      int
+	size        int
 	wroteHeader bool
 }
 
@@ -52,9 +81,24 @@ func (rw *responseWriter) WriteHeader(code int) {
 	if rw.wroteHeader {
 		return
 	}
-	rw.status = code
-	rw.wroteHeader = true
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		rw.status = code
+		rw.wroteHeader = true
+	}
 	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *responseWriter) Write(b []byte) (int, error) {
+	rw.wroteHeader = true
+	n, err := rw.ResponseWriter.Write(b)
+	rw.size += n
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the connection, which streaming
+// answers and WebSocket upgrades need.
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
 }
 
 // Logging returns a middleware that logs request details using zerolog.
@@ -87,6 +131,10 @@ func Recovery(logger zerolog.Logger) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if rec := recover(); rec != nil {
+					if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+						// The proxy aborts an answer that broke off half way.
+						panic(rec)
+					}
 					logger.Error().
 						Str("method", r.Method).
 						Str("path", r.URL.Path).
@@ -94,7 +142,7 @@ func Recovery(logger zerolog.Logger) func(http.Handler) http.Handler {
 						Interface("panic", rec).
 						Msg("panic recovered")
 
-					http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+					WriteError(w, http.StatusInternalServerError, "internal server error")
 				}
 			}()
 
@@ -126,6 +174,9 @@ func CORS(allowedOrigins []string, allowedMethods []string) func(http.Handler) h
 			origin := r.Header.Get("Origin")
 			_, wildcard := originsSet["*"]
 
+			if !wildcard {
+				w.Header().Add("Vary", "Origin")
+			}
 			if wildcard || origin == "" {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
 			} else if _, ok := originsSet[origin]; ok {
@@ -147,25 +198,20 @@ func CORS(allowedOrigins []string, allowedMethods []string) func(http.Handler) h
 }
 
 // RateLimit returns a middleware that applies rate limiting using the provided limiter.
+// key names the client a request belongs to.
 func RateLimit(limiter interface {
 	Allow(key string) (bool, int, time.Time)
-}) func(http.Handler) http.Handler {
+}, key func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Use client IP as the rate limit key
-			key := r.RemoteAddr
-			if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-				key = forwarded
-			}
-
-			allowed, remaining, resetAt := limiter.Allow(key)
+			allowed, remaining, resetAt := limiter.Allow(key(r))
 
 			w.Header().Set("X-RateLimit-Remaining", fmt.Sprintf("%d", remaining))
 			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", resetAt.Unix()))
 
 			if !allowed {
 				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(time.Until(resetAt).Seconds())+1))
-				http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
+				WriteError(w, http.StatusTooManyRequests, "rate limit exceeded")
 				return
 			}
 
@@ -175,16 +221,18 @@ func RateLimit(limiter interface {
 }
 
 // Metrics returns a middleware that records request metrics to Prometheus.
-func Metrics(recorder *metrics.Recorder) func(http.Handler) http.Handler {
+// label returns the route a request belongs to.
+func Metrics(recorder *metrics.Recorder, label func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			defer recorder.RequestStarted(r.Method)()
 			wrapped := wrapResponseWriter(w)
+			route := label(r)
 
 			next.ServeHTTP(wrapped, r)
 
-			duration := time.Since(start)
-			recorder.RecordRequest(r.Method, r.URL.Path, wrapped.status, duration)
+			recorder.RecordRequest(r.Method, route, wrapped.status, wrapped.size, time.Since(start))
 		})
 	}
 }

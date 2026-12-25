@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   # ─── API Gateway ──────────────────────────────────────────
   gateway:
@@ -16,28 +14,41 @@ services:
     volumes:
       - ../configs/gateway.yaml:/etc/gateway/gateway.yaml:ro
     environment:
+      - GATEWAY_REDIS_ENABLED=true
       - GATEWAY_REDIS_HOST=redis
-      - GATEWAY_POSTGRES_HOST=postgres
+      # Set your own values in the shell or in deployments/.env
+      - GATEWAY_AUTH_JWT_SECRET=${JWT_SECRET:-change-me-local-only}
+      - GATEWAY_ADMIN_API_KEY=${ADMIN_API_KEY:-change-me-local-admin}
     depends_on:
       redis:
-        condition: service_healthy
-      postgres:
         condition: service_healthy
     restart: unless-stopped
     networks:
       - gateway-net
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9091/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+
+  # ─── Example upstreams ────────────────────────────────────
+  # Small servers that answer with the request they received.
+  user-service:
+    image: traefik/whoami:v1.10
+    command: ["--port=8001", "--name=user-service"]
+    networks:
+      - gateway-net
+
+  product-service:
+    image: traefik/whoami:v1.10
+    command: ["--port=8002", "--name=product-service"]
+    networks:
+      - gateway-net
+
+  order-service:
+    image: traefik/whoami:v1.10
+    command: ["--port=8003", "--name=order-service"]
+    networks:
+      - gateway-net
 
   # ─── Redis ────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
     volumes:
       - redis-data:/data
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
@@ -48,26 +59,6 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
-      retries: 5
-
-  # ─── PostgreSQL ───────────────────────────────────────────
-  postgres:
-    image: postgres:16-alpine
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway_secret
-      POSTGRES_DB: gateway
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    restart: unless-stopped
-    networks:
-      - gateway-net
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gateway"]
-      interval: 10s
-      timeout: 5s
       retries: 5
 
   # ─── Prometheus ───────────────────────────────────────────
@@ -96,6 +87,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - grafana-data:/var/lib/grafana
+      - ./grafana/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
     depends_on:
       - prometheus
     restart: unless-stopped
@@ -104,7 +96,6 @@ services:
 
 volumes:
   redis-data:
-  postgres-data:
   prometheus-data:
   grafana-data:
 

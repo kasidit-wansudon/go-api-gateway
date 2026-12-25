@@ -1,40 +1,65 @@
 // Package proxy implements a dynamic reverse proxy that routes incoming requests
-// to configured upstream services with support for path-based routing, header
-// manipulation, and request/response transformation.
+// to configured upstream services by path and applies the rules of the matched
+// route: allowed methods, JWT authentication, rate limit, timeout and circuit
+// breaker.
 package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"github.com/kasidit-wansudon/go-api-gateway/internal/auth"
+	"github.com/kasidit-wansudon/go-api-gateway/internal/circuit"
 	"github.com/kasidit-wansudon/go-api-gateway/internal/config"
+	"github.com/kasidit-wansudon/go-api-gateway/internal/metrics"
+	"github.com/kasidit-wansudon/go-api-gateway/internal/middleware"
+	"github.com/kasidit-wansudon/go-api-gateway/internal/ratelimit"
 )
+
+// Options are the shared services that routes need. All fields are optional,
+// but a route with auth_required cannot be added without a Validator.
+type Options struct {
+	Validator *auth.Validator
+	Recorder  *metrics.Recorder
+	// NewLimiter creates the limiter of a route. Defaults to an in-memory
+	// token bucket.
+	NewLimiter func(route string, rule config.RateLimitRule) ratelimit.Limiter
+	// TrustForwardedFor keeps X-Forwarded-* headers sent by the client.
+	TrustForwardedFor bool
+}
 
 // Router manages dynamic route registration and reverse proxy dispatch.
 type Router struct {
-	mu       sync.RWMutex
-	routes   map[string]*Route
-	logger   zerolog.Logger
+	mu        sync.RWMutex
+	routes    map[string]*Route
+	logger    zerolog.Logger
 	transport http.RoundTripper
+	opts      Options
 }
 
 // Route represents a single proxy route with its upstream target.
 type Route struct {
-	Config config.RouteConfig
-	Proxy  *httputil.ReverseProxy
+	Config  config.RouteConfig
+	handler http.Handler
+	limiter ratelimit.Limiter
 }
 
 // NewRouter creates a new reverse proxy router.
-func NewRouter(logger zerolog.Logger) *Router {
+func NewRouter(logger zerolog.Logger, opts Options) *Router {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -48,66 +73,174 @@ func NewRouter(logger zerolog.Logger) *Router {
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 
+	if opts.NewLimiter == nil {
+		opts.NewLimiter = func(_ string, rule config.RateLimitRule) ratelimit.Limiter {
+			return ratelimit.NewTokenBucket(rule.Rate, rule.Burst, rule.Window)
+		}
+	}
+
 	return &Router{
 		routes:    make(map[string]*Route),
 		logger:    logger,
 		transport: transport,
+		opts:      opts,
 	}
 }
 
-// AddRoute registers a new route with the given configuration.
+// AddRoute registers a new route, replacing a route with the same path.
 func (r *Router) AddRoute(cfg config.RouteConfig) error {
-	target, err := url.Parse(cfg.Upstream)
+	route, err := r.newRoute(cfg)
 	if err != nil {
-		return fmt.Errorf("invalid upstream URL %q: %w", cfg.Upstream, err)
-	}
-
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = r.transport
-	proxy.ErrorHandler = r.errorHandler
-
-	// Customize the director to handle path rewriting
-	originalDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		originalDirector(req)
-		if cfg.StripPrefix {
-			req.URL.Path = strings.TrimPrefix(req.URL.Path, cfg.Path)
-			if req.URL.Path == "" {
-				req.URL.Path = "/"
-			}
-		}
-		req.Header.Set("X-Forwarded-Host", req.Host)
-		req.Header.Set("X-Gateway-Request-Time", time.Now().UTC().Format(time.RFC3339Nano))
-	}
-
-	route := &Route{
-		Config: cfg,
-		Proxy:  proxy,
+		return err
 	}
 
 	r.mu.Lock()
 	r.routes[cfg.Path] = route
 	r.mu.Unlock()
 
-	r.logger.Info().
-		Str("path", cfg.Path).
-		Str("upstream", cfg.Upstream).
-		Bool("strip_prefix", cfg.StripPrefix).
-		Msg("route registered")
-
+	r.logRoute(cfg)
 	return nil
 }
 
-// RemoveRoute unregisters a route by path.
-func (r *Router) RemoveRoute(path string) {
+// newRoute builds the handler chain of a route:
+// methods -> auth -> rate limit -> timeout -> circuit breaker -> upstream.
+func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.AuthRequired && (r.opts.Validator == nil || !r.opts.Validator.Configured()) {
+		return nil, errors.New("auth_required needs auth.jwt_secret to be set")
+	}
+	target, err := url.Parse(cfg.Upstream)
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream URL %q: %w", cfg.Upstream, err)
+	}
+
+	transport := r.transport
+	if cfg.CircuitBreaker.Enabled {
+		transport = &breakerTransport{
+			next:     r.transport,
+			breaker:  circuit.NewBreaker(cfg.CircuitBreaker.MaxFailures, cfg.CircuitBreaker.ResetTimeout),
+			recorder: r.opts.Recorder,
+			route:    cfg.Path,
+		}
+	}
+
+	route := &Route{Config: cfg}
+	route.handler = &httputil.ReverseProxy{
+		Transport: transport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			if cfg.StripPrefix {
+				stripPrefix(pr.Out.URL, cfg.Path)
+			}
+			pr.SetURL(target)
+			if r.opts.TrustForwardedFor {
+				pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+			}
+			pr.SetXForwarded()
+			pr.Out.Header.Set("X-Gateway-Request-Time", time.Now().UTC().Format(time.RFC3339Nano))
+		},
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			r.handleError(w, req, cfg, err)
+		},
+	}
+
+	if cfg.Timeout > 0 {
+		route.handler = withTimeout(route.handler, cfg.Timeout)
+	}
+	if cfg.RateLimit.Enabled {
+		route.limiter = r.opts.NewLimiter(cfg.Path, cfg.RateLimit)
+		route.handler = middleware.RateLimit(route.limiter, r.clientKey)(route.handler)
+	}
+	if cfg.AuthRequired {
+		route.handler = r.opts.Validator.Middleware(route.handler)
+	}
+	return route, nil
+}
+
+// clientKey identifies the client of a route limit: the token's subject when the
+// request is authenticated, its address otherwise.
+func (r *Router) clientKey(req *http.Request) string {
+	if claims, ok := auth.ClaimsFromContext(req.Context()); ok && claims.Subject != "" {
+		return "sub:" + claims.Subject
+	}
+	return "ip:" + middleware.ClientIP(req, r.opts.TrustForwardedFor)
+}
+
+// stripPrefix removes the route path from the URL, also in its escaped form.
+func stripPrefix(u *url.URL, prefix string) {
+	prefix = strings.TrimSuffix(prefix, "/")
+	u.Path = ensureSlash(strings.TrimPrefix(u.Path, prefix))
+	if u.RawPath != "" {
+		u.RawPath = ensureSlash(strings.TrimPrefix(u.RawPath, prefix))
+	}
+}
+
+func ensureSlash(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+// withTimeout limits a request, and moves the server's write deadline so that a
+// route may take longer than server.write_timeout.
+func withTimeout(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+		ctx, cancel := context.WithTimeout(req.Context(), timeout)
+		defer cancel()
+		next.ServeHTTP(w, req.WithContext(ctx))
+	})
+}
+
+// errUpstreamStatus marks a 5xx answer as a failure for the circuit breaker.
+var errUpstreamStatus = errors.New("upstream answered with a server error")
+
+// breakerTransport sends requests through a circuit breaker. Connection errors,
+// timeouts and 5xx answers count as failures.
+type breakerTransport struct {
+	next     http.RoundTripper
+	breaker  *circuit.Breaker
+	recorder *metrics.Recorder
+	route    string
+}
+
+func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var resp *http.Response
+	err := t.breaker.Execute(func() error {
+		var err error
+		resp, err = t.next.RoundTrip(req)
+		if err == nil && resp.StatusCode >= http.StatusInternalServerError {
+			return errUpstreamStatus
+		}
+		return err
+	})
+	if t.recorder != nil {
+		t.recorder.SetCircuitState(t.route, int(t.breaker.CurrentState()))
+	}
+	if errors.Is(err, errUpstreamStatus) {
+		return resp, nil
+	}
+	return resp, err
+}
+
+// RemoveRoute unregisters a route by path and reports whether it existed.
+func (r *Router) RemoveRoute(path string) bool {
 	r.mu.Lock()
+	_, ok := r.routes[path]
 	delete(r.routes, path)
 	r.mu.Unlock()
 
-	r.logger.Info().Str("path", path).Msg("route removed")
+	if ok {
+		r.logger.Info().Str("path", path).Msg("route removed")
+	}
+	return ok
 }
 
 // GetRoute returns the route matching the given request path.
+// A route matches its own path and everything below it: /users matches /users/1
+// but not /users-export.
 func (r *Router) GetRoute(path string) (*Route, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -121,7 +254,7 @@ func (r *Router) GetRoute(path string) (*Route, bool) {
 	var bestMatch *Route
 	bestLen := 0
 	for prefix, route := range r.routes {
-		if strings.HasPrefix(path, prefix) && len(prefix) > bestLen {
+		if len(prefix) > bestLen && matchesPrefix(path, prefix) {
 			bestMatch = route
 			bestLen = len(prefix)
 		}
@@ -130,7 +263,20 @@ func (r *Router) GetRoute(path string) (*Route, bool) {
 	return bestMatch, bestMatch != nil
 }
 
-// ListRoutes returns all registered routes.
+func matchesPrefix(path, prefix string) bool {
+	return strings.HasPrefix(path, prefix) &&
+		(len(path) == len(prefix) || strings.HasSuffix(prefix, "/") || path[len(prefix)] == '/')
+}
+
+// RouteLabel returns the path of the matching route for logs and metrics.
+func (r *Router) RouteLabel(req *http.Request) string {
+	if route, ok := r.GetRoute(req.URL.Path); ok {
+		return route.Config.Path
+	}
+	return "unmatched"
+}
+
+// ListRoutes returns all registered routes, sorted by path.
 func (r *Router) ListRoutes() []config.RouteConfig {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -139,6 +285,7 @@ func (r *Router) ListRoutes() []config.RouteConfig {
 	for _, route := range r.routes {
 		routes = append(routes, route.Config)
 	}
+	sort.Slice(routes, func(i, j int) bool { return routes[i].Path < routes[j].Path })
 	return routes
 }
 
@@ -146,51 +293,105 @@ func (r *Router) ListRoutes() []config.RouteConfig {
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	route, found := r.GetRoute(req.URL.Path)
 	if !found {
-		http.Error(w, `{"error":"no route matched"}`, http.StatusBadGateway)
+		middleware.WriteError(w, http.StatusNotFound, "no route matched")
 		return
 	}
 
-	// Check allowed methods
-	if len(route.Config.Methods) > 0 {
-		allowed := false
-		for _, m := range route.Config.Methods {
-			if strings.EqualFold(m, req.Method) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-			return
-		}
+	if len(route.Config.Methods) > 0 && !methodAllowed(route.Config.Methods, req.Method) {
+		w.Header().Set("Allow", strings.Join(route.Config.Methods, ", "))
+		middleware.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
 	}
 
-	// Apply per-route timeout
-	if route.Config.Timeout > 0 {
-		ctx, cancel := context.WithTimeout(req.Context(), route.Config.Timeout)
-		defer cancel()
-		req = req.WithContext(ctx)
-	}
-
-	route.Proxy.ServeHTTP(w, req)
+	route.handler.ServeHTTP(w, req)
 }
 
-// errorHandler handles upstream proxy errors.
-func (r *Router) errorHandler(w http.ResponseWriter, req *http.Request, err error) {
+func methodAllowed(methods []string, method string) bool {
+	for _, m := range methods {
+		if strings.EqualFold(m, method) {
+			return true
+		}
+	}
+	return false
+}
+
+// handleError answers requests that got no response from the upstream.
+func (r *Router) handleError(w http.ResponseWriter, req *http.Request, cfg config.RouteConfig, err error) {
+	status, kind, message := http.StatusBadGateway, "connection", "upstream service unavailable"
+	switch {
+	case errors.Is(err, circuit.ErrCircuitOpen):
+		status, kind, message = http.StatusServiceUnavailable, "circuit_open", "upstream temporarily disabled after repeated failures"
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(cfg.CircuitBreaker.ResetTimeout.Seconds()))))
+	case errors.Is(err, context.DeadlineExceeded):
+		status, kind, message = http.StatusGatewayTimeout, "timeout", "upstream timed out"
+	case errors.Is(err, context.Canceled):
+		kind = "client_closed"
+	}
+
 	r.logger.Error().Err(err).
 		Str("method", req.Method).
 		Str("path", req.URL.Path).
+		Str("upstream", cfg.Upstream).
+		Str("type", kind).
 		Msg("proxy error")
+	if r.opts.Recorder != nil {
+		r.opts.Recorder.RecordUpstreamError(cfg.Upstream, kind)
+	}
 
-	http.Error(w, `{"error":"upstream service unavailable"}`, http.StatusBadGateway)
+	middleware.WriteError(w, status, message)
 }
 
-// LoadRoutes initializes routes from configuration.
+// LoadRoutes replaces all routes with the given ones. Nothing changes when one of
+// them is invalid. Routes whose configuration is unchanged keep their rate limit
+// and circuit breaker state.
 func (r *Router) LoadRoutes(routes []config.RouteConfig) error {
+	r.mu.RLock()
+	current := r.routes
+	next := make(map[string]*Route, len(routes))
 	for _, cfg := range routes {
-		if err := r.AddRoute(cfg); err != nil {
-			return fmt.Errorf("failed to add route %s: %w", cfg.Path, err)
+		if old, ok := current[cfg.Path]; ok && reflect.DeepEqual(old.Config, cfg) {
+			next[cfg.Path] = old
 		}
 	}
+	r.mu.RUnlock()
+
+	for _, cfg := range routes {
+		if _, kept := next[cfg.Path]; kept {
+			continue
+		}
+		route, err := r.newRoute(cfg)
+		if err != nil {
+			return fmt.Errorf("failed to add route %s: %w", cfg.Path, err)
+		}
+		next[cfg.Path] = route
+	}
+
+	r.mu.Lock()
+	r.routes = next
+	r.mu.Unlock()
+
+	for _, cfg := range routes {
+		r.logRoute(cfg)
+	}
 	return nil
+}
+
+// CleanupLimiters drops in-memory rate limit entries not used within ttl.
+func (r *Router) CleanupLimiters(ttl time.Duration) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, route := range r.routes {
+		if c, ok := route.limiter.(ratelimit.Cleaner); ok {
+			c.Cleanup(ttl)
+		}
+	}
+}
+
+func (r *Router) logRoute(cfg config.RouteConfig) {
+	r.logger.Info().
+		Str("path", cfg.Path).
+		Str("upstream", cfg.Upstream).
+		Bool("strip_prefix", cfg.StripPrefix).
+		Bool("auth_required", cfg.AuthRequired).
+		Msg("route registered")
 }

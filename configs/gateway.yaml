@@ -10,27 +10,29 @@ server:
   write_timeout: 15s
   idle_timeout: 60s
   shutdown_timeout: 30s
+  trust_forwarded_for: false   # true only behind a proxy that sets X-Forwarded-For
+
+# Applies to every client before routing. Routes can add their own limit.
+rate_limit:
+  enabled: true
+  rate: 1000        # requests per window
+  burst: 100        # requests at once
+  window: 1m
 
 logging:
   level: info        # debug | info | warn | error
   format: json       # json | console
 
+# Redis shares rate limits between several gateways. Without it each gateway counts alone.
 redis:
+  enabled: false
   host: redis
   port: 6379
   password: ""
   db: 0
 
-postgres:
-  host: postgres
-  port: 5432
-  user: gateway
-  password: gateway_secret
-  dbname: gateway
-  sslmode: disable
-
 auth:
-  jwt_secret: change-me-in-production-use-a-strong-secret
+  jwt_secret: change-me-in-production-use-a-strong-secret   # GATEWAY_AUTH_JWT_SECRET
   jwt_issuer: go-api-gateway
   token_expiry: 24h
 
@@ -42,7 +44,7 @@ metrics:
 admin:
   enabled: true
   port: 9091
-  api_key: admin-secret-key
+  api_key: change-me-admin-key   # GATEWAY_ADMIN_API_KEY
 
 routes:
   - path: /api/v1/users
@@ -59,7 +61,6 @@ routes:
     circuit_breaker:
       enabled: true
       max_failures: 5
-      timeout: 30s
       reset_timeout: 60s
 
   - path: /api/v1/products
@@ -76,7 +77,6 @@ routes:
     circuit_breaker:
       enabled: true
       max_failures: 5
-      timeout: 30s
       reset_timeout: 60s
 
   - path: /api/v1/orders
@@ -93,5 +93,4 @@ routes:
     circuit_breaker:
       enabled: true
       max_failures: 3
-      timeout: 30s
       reset_timeout: 120s

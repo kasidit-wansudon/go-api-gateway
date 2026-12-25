@@ -96,10 +96,10 @@ func TestValidator_IssuerMismatch(t *testing.T) {
 
 func TestExtractToken(t *testing.T) {
 	tests := []struct {
-		name        string
-		authHeader  string
-		wantToken   string
-		wantErr     bool
+		name       string
+		authHeader string
+		wantToken  string
+		wantErr    bool
 	}{
 		{
 			name:       "valid bearer token",

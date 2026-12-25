@@ -1,5 +1,5 @@
-// Package ratelimit implements a token bucket rate limiter with support for
-// both in-memory and Redis-backed distributed limiting.
+// Package ratelimit implements a token bucket rate limiter, in memory for a single
+// gateway or in Redis for several gateways that share their limits.
 package ratelimit
 
 import (
@@ -13,6 +13,11 @@ type Limiter interface {
 	// Allow checks if a request identified by key is allowed.
 	// Returns true if allowed, along with remaining tokens and reset time.
 	Allow(key string) (allowed bool, remaining int, resetAt time.Time)
+}
+
+// Cleaner is implemented by limiters that keep entries in memory.
+type Cleaner interface {
+	Cleanup(ttl time.Duration)
 }
 
 // TokenBucket implements a token bucket rate limiter with in-memory storage.

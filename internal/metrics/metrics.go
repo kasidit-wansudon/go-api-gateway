@@ -2,16 +2,18 @@
 package metrics
 
 import (
-	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Recorder wraps Prometheus metrics for gateway request tracking.
 type Recorder struct {
+	registry        *prometheus.Registry
 	requestsTotal   *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	activeRequests  *prometheus.GaugeVec
@@ -23,6 +25,7 @@ type Recorder struct {
 // NewRecorder creates and registers Prometheus metrics.
 func NewRecorder(namespace string) *Recorder {
 	r := &Recorder{
+		registry: prometheus.NewRegistry(),
 		requestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: namespace,
@@ -71,11 +74,13 @@ func NewRecorder(namespace string) *Recorder {
 				Name:      "circuit_breaker_state",
 				Help:      "Circuit breaker state (0=closed, 1=open, 2=half-open).",
 			},
-			[]string{"upstream"},
+			[]string{"route"},
 		),
 	}
 
-	prometheus.MustRegister(
+	r.registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		r.requestsTotal,
 		r.requestDuration,
 		r.activeRequests,
@@ -87,11 +92,20 @@ func NewRecorder(namespace string) *Recorder {
 	return r
 }
 
-// RecordRequest records metrics for a completed HTTP request.
-func (r *Recorder) RecordRequest(method, path string, status int, duration time.Duration) {
-	statusStr := fmt.Sprintf("%d", status)
-	r.requestsTotal.WithLabelValues(method, path, statusStr).Inc()
+// RecordRequest records metrics for a completed HTTP request. path should be the
+// path of the matched route, not of the request, to keep the number of series small.
+func (r *Recorder) RecordRequest(method, path string, status, size int, duration time.Duration) {
+	method = methodLabel(method)
+	r.requestsTotal.WithLabelValues(method, path, strconv.Itoa(status)).Inc()
 	r.requestDuration.WithLabelValues(method, path).Observe(duration.Seconds())
+	r.responseSize.WithLabelValues(method, path).Observe(float64(size))
+}
+
+// RequestStarted counts a request as active until the returned function is called.
+func (r *Recorder) RequestStarted(method string) (done func()) {
+	gauge := r.activeRequests.WithLabelValues(methodLabel(method))
+	gauge.Inc()
+	return gauge.Dec
 }
 
 // RecordUpstreamError records an upstream error event.
@@ -99,12 +113,22 @@ func (r *Recorder) RecordUpstreamError(upstream, errorType string) {
 	r.upstreamErrors.WithLabelValues(upstream, errorType).Inc()
 }
 
-// SetCircuitState sets the circuit breaker state gauge for an upstream.
-func (r *Recorder) SetCircuitState(upstream string, state int) {
-	r.circuitState.WithLabelValues(upstream).Set(float64(state))
+// SetCircuitState sets the circuit breaker state gauge of a route.
+func (r *Recorder) SetCircuitState(route string, state int) {
+	r.circuitState.WithLabelValues(route).Set(float64(state))
 }
 
 // Handler returns the Prometheus metrics HTTP handler.
-func Handler() http.Handler {
-	return promhttp.Handler()
+func (r *Recorder) Handler() http.Handler {
+	return promhttp.HandlerFor(r.registry, promhttp.HandlerOpts{})
+}
+
+// methodLabel maps methods invented by clients to one label.
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	}
+	return "OTHER"
 }

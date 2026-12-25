@@ -29,7 +29,7 @@ build-linux: ## Cross-compile for Linux (amd64)
 
 # ─── Run ────────────────────────────────────────────────────
 run: build ## Build and run the gateway locally
-	./bin/$(BINARY_NAME) --config configs/gateway.yaml
+	./bin/$(BINARY_NAME) --config configs/gateway.local.yaml
 
 # ─── Test ───────────────────────────────────────────────────
 test: ## Run all tests
@@ -50,7 +50,8 @@ fmt: ## Format Go source files
 vet: ## Run Go vet
 	$(GOVET) ./...
 
-lint: vet fmt ## Run linters (vet + fmt check)
+lint: vet ## Run go vet and check the formatting
+	@test -z "$$(gofmt -l .)" || (gofmt -l . && echo "run: make fmt" && exit 1)
 	@echo "Lint checks passed"
 
 # ─── Docker ─────────────────────────────────────────────────

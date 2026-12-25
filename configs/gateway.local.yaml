@@ -1,0 +1,34 @@
+# Try the gateway on this machine without Docker: see "Quick start" in the README.
+server:
+  port: 8080
+
+logging:
+  format: console
+
+auth:
+  jwt_secret: change-me-local-only
+  jwt_issuer: go-api-gateway
+
+admin:
+  api_key: change-me-local-admin
+
+routes:
+  - path: /public
+    upstream: http://localhost:8001
+    methods: [GET]
+    strip_prefix: true
+    rate_limit:
+      enabled: true
+      rate: 60
+      burst: 5
+      window: 1m
+    circuit_breaker:
+      enabled: true
+      max_failures: 3
+      reset_timeout: 10s
+
+  - path: /private
+    upstream: http://localhost:8001
+    methods: [GET]
+    strip_prefix: true
+    auth_required: true

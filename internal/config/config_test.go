@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,10 +38,12 @@ func TestEnvironmentOverridesNestedKeys(t *testing.T) {
 
 func TestUnsafeConfigurationsAreRejected(t *testing.T) {
 	for name, yaml := range map[string]string{
-		"admin without key":   "admin: {enabled: true}",
-		"auth without secret": "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a', auth_required: true}]",
-		"duplicate route":     "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a'}, {path: /a, upstream: 'http://b'}]",
-		"breaker without max": "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a', circuit_breaker: {enabled: true}}]",
+		"admin without key":    "admin: {enabled: true}",
+		"auth without secret":  "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a', auth_required: true}]",
+		"duplicate route":      "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a'}, {path: /a, upstream: 'http://b'}]",
+		"misspelled route key": "admin: {enabled: false}\nauth: {jwt_secret: s}\nroutes: [{path: /a, upstream: 'http://a', auth_requird: true}]",
+		"misspelled section":   "admin: {enabled: false}\nrate_limits: {enabled: true}",
+		"breaker without max":  "admin: {enabled: false}\nroutes: [{path: /a, upstream: 'http://a', circuit_breaker: {enabled: true}}]",
 	} {
 		path := filepath.Join(t.TempDir(), "c.yaml")
 		write(t, path, yaml)
@@ -63,6 +66,10 @@ func TestReloadKeepsOldConfigurationOnError(t *testing.T) {
 	}
 	if got := m.Get().Server.Port; got != 1111 {
 		t.Errorf("port = %d after a failed reload", got)
+	}
+	write(t, path, "admin: {api_key: k}\nserver: {port: 2222}\nroutes: [{path: /a, upstream: 'http://a', auth_requird: true}]\n")
+	if err := m.Reload(); err == nil || !strings.Contains(err.Error(), "auth_requird") {
+		t.Errorf("reload with a misspelled key: %v", err)
 	}
 	write(t, path, "admin: {api_key: k}\nserver: {port: 3333}\n")
 	if err := m.Reload(); err != nil {

@@ -174,7 +174,8 @@ func NewManager(path string) (*Manager, error) {
 
 func decode(v *viper.Viper) (*Config, error) {
 	cfg := &Config{}
-	if err := v.Unmarshal(cfg); err != nil {
+	// Exact: a misspelled auth_required must not open a route.
+	if err := v.UnmarshalExact(cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 	if err := cfg.Validate(); err != nil {

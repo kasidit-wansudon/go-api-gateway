@@ -105,7 +105,7 @@ curl -X POST localhost:9091/api/v1/routes \
   -d '{"path": "/pay", "upstream": "http://payments:8004", "auth_required": true, "timeout": "10s"}'
 ```
 
-Routes added here live in memory: a reload or restart brings back those of the file. A reload changes routes only; ports, secrets and the global limit need a restart. An invalid file is refused and the running routes stay.
+Routes added here live in memory: a reload or restart brings back those of the file. A reload changes routes only; ports, secrets and the global limit need a restart. An invalid file, also one with an unknown setting, is refused and the running routes stay.
 
 ## Metrics
 

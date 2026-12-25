@@ -72,7 +72,8 @@ func TestForwardedRequest(t *testing.T) {
 	route := config.RouteConfig{Path: "/api/users", Upstream: up + "/v2", StripPrefix: true, Methods: []string{"GET"}}
 
 	r := newRouter(t, Options{}, route)
-	if rec := do(r, "GET", "/api/users/a%2Fb?x=1", "X-Forwarded-For", "6.6.6.6"); rec.Code != 200 {
+	forwarded := []string{"X-Forwarded-For", "6.6.6.6", "X-Forwarded-Proto", "https", "X-Forwarded-Host", "shop.example"}
+	if rec := do(r, "GET", "/api/users/a%2Fb?x=1", forwarded...); rec.Code != 200 {
 		t.Fatalf("got %d", rec.Code)
 	}
 	if got := seen.URL.EscapedPath() + "?" + seen.URL.RawQuery; got != "/v2/a%2Fb?x=1" {
@@ -81,14 +82,21 @@ func TestForwardedRequest(t *testing.T) {
 	if got := seen.Header.Get("X-Forwarded-For"); got != "192.0.2.1" {
 		t.Errorf("forged X-Forwarded-For passed on: %q", got)
 	}
-	if got := seen.Header.Get("X-Forwarded-Host"); got != "example.com" {
-		t.Errorf("X-Forwarded-Host = %q", got)
+	if host, proto := seen.Header.Get("X-Forwarded-Host"), seen.Header.Get("X-Forwarded-Proto"); host != "example.com" || proto != "http" {
+		t.Errorf("forged headers passed on: X-Forwarded-Host %q, X-Forwarded-Proto %q", host, proto)
 	}
 
 	trusting := newRouter(t, Options{TrustForwardedFor: true}, route)
-	do(trusting, "GET", "/api/users", "X-Forwarded-For", "6.6.6.6")
+	do(trusting, "GET", "/api/users", forwarded...)
 	if got := seen.Header.Get("X-Forwarded-For"); got != "6.6.6.6, 192.0.2.1" {
 		t.Errorf("trusted X-Forwarded-For = %q", got)
+	}
+	if host, proto := seen.Header.Get("X-Forwarded-Host"), seen.Header.Get("X-Forwarded-Proto"); host != "shop.example" || proto != "https" {
+		t.Errorf("trusted X-Forwarded-Host = %q, X-Forwarded-Proto = %q", host, proto)
+	}
+	do(trusting, "GET", "/api/users")
+	if host, proto := seen.Header.Get("X-Forwarded-Host"), seen.Header.Get("X-Forwarded-Proto"); host != "example.com" || proto != "http" {
+		t.Errorf("without headers: X-Forwarded-Host = %q, X-Forwarded-Proto = %q", host, proto)
 	}
 
 	if rec := do(r, "DELETE", "/api/users/1"); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET" {

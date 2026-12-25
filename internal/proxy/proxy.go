@@ -146,6 +146,14 @@ func (r *Router) newRoute(cfg config.RouteConfig) (*Route, error) {
 				pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 			}
 			pr.SetXForwarded()
+			if r.opts.TrustForwardedFor {
+				// The proxy in front knows whether the client came with HTTPS.
+				for _, name := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
+					if v := pr.In.Header.Get(name); v != "" {
+						pr.Out.Header.Set(name, v)
+					}
+				}
+			}
 			pr.Out.Header.Set("X-Gateway-Request-Time", time.Now().UTC().Format(time.RFC3339Nano))
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
